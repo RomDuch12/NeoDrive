@@ -18,6 +18,7 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from src.core.sim_cycles import sans_sequences
 from src.io import simpl_batch as sb
 from src.io.simpl_analyzer import parse_tool_descriptions
 
@@ -103,7 +104,10 @@ def parse_tool_usages(content: str) -> List[Dict]:
     usages: List[Dict] = []
     current = None
     program = ""
-    for lineno, raw in enumerate(content.split('\n'), start=1):
+    # (une séquence $$$ ne porte ni « Tool … » ni « program »)
+    for lineno, raw in enumerate(
+            sans_sequences(content, 'Tool ', 'Tool\t', 'program'
+                           ).split('\n'), start=1):
         stripped = raw.strip()
         pm = _PROG_RE.match(raw)
         if pm:

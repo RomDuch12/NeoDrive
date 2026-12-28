@@ -42,7 +42,7 @@ def gitignore() -> str:
     lignes = ['__pycache__/', '*.pyc', 'build/', 'dist/', 'versions/',
               'programs/', 'Machine/', 'Étaux et mandrins/',
               'Plaques de reprise/', 'Programmes outils/', 'atelier.json',
-              '',
+              'noyau/target/', 'src/core/neodrive_noyau.dll', '',
               "# data/: les données génériques seulement — outils, favoris,",
               "# gammes, catalogue et réglages sont ceux de l'utilisateur",
               'data/*']

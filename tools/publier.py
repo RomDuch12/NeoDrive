@@ -71,7 +71,9 @@ SOURCES = ('src', 'main.py', 'neodrive.spec', 'requirements.txt',
            'LICENSE-MIT.txt', 'LICENSE-APACHE.txt', 'THIRD_PARTY_NOTICES.md',
            'README.md', 'tools/comme_l_exe.py', 'tools/inventaire_exe.py',
            'tools/licences_tierces.py', 'tools/publier.py',
-           'tools/depot_public.py') + tuple(
+           'tools/depot_public.py', 'tools/construire_noyau.py',
+           'noyau/Cargo.toml', 'noyau/Cargo.lock', 'noyau/build.rs',
+           'noyau/src') + tuple(
                f'data/{nom}' for nom in DATA_LIBRE)
 # le fichier privé de l'atelier (voir plus haut)
 CONFIG_ATELIER = 'atelier.json'

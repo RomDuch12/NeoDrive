@@ -22,6 +22,7 @@ trou entre eux, ni pixel compté deux fois, ce qui compte pour la transparence.
 
 import numpy as np
 
+from src.core import noyau
 from src.gui.traits_en_points import segments_visibles
 
 #: les triangles opaques passent par paquets de cette taille
@@ -355,6 +356,10 @@ class Raster:
                              for k in range(5)))
 
     def _opaques(self, x, y, d, rgb) -> None:
+        if noyau.actif():
+            noyau.opaques(x, y, d, rgb, self.largeur, self.hauteur,
+                          self.couleur, self.z)
+            return
         n = len(rgb)
         if n > TRIANGLES_PAR_PAQUET:
             for a in range(0, n, TRIANGLES_PAR_PAQUET):
@@ -420,6 +425,13 @@ class Raster:
             np.copyto(couleur[p:q], c, where=gagne)
 
     def _transparents(self, x, y, d, rgb, alpha) -> None:
+        if noyau.actif():
+            if self.z_devant is None:
+                self.z_devant = np.full(len(self.z), np.inf, dtype=np.float32)
+            noyau.transparents(x, y, d, rgb, alpha, self.largeur,
+                               self.hauteur, self.couleur, self.z,
+                               self.z_devant)
+            return
         s = _Scene(x, y, d, self.largeur, self.hauteur)
         if s.vide:
             return
@@ -493,6 +505,12 @@ class Raster:
             return
         x0, y0, dx, dy, d0, dd, t0, t1 = (a[vus] for a in (
             x0, y0, dx, dy, d0, dd, t0, t1))
+        if noyau.actif():
+            noyau.traits(np.column_stack([x0, y0, d0, dx, dy, dd, t0, t1]),
+                         rgba, epaisseur, lisse, biais, TRAIT_DERRIERE,
+                         self.largeur, self.hauteur, self.couleur, self.z,
+                         self.z_devant)
+            return
         grand = np.maximum(np.abs(dx), np.abs(dy))
         n = np.ceil(grand * (t1 - t0)).astype(np.int64) + 1
         r = np.repeat(np.arange(len(n)), n)

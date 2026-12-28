@@ -1045,8 +1045,8 @@ class VueScene(Vue3D):
 
         h = max(6.0, 4.0 * r)
         if genre == 'cone':
-            demi = math.radians(max(1.0, float(forme.get('angle') or 90.0))
-                                / 2)
+            from src.core.enlevement import demi_angle
+            demi = demi_angle(forme)
             rp = max(0.0, float(forme.get('pointe') or 0.0) / 2.0)
             hc = max(0.01, (r - rp) / math.tan(demi))
             sortie = [anneau(r, z + hc), anneau(r, z + hc + h)]

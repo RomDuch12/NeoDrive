@@ -43,6 +43,8 @@ from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 
+from src.core import noyau
+
 from .dxfimport import Cancelled, ImportReport
 from .geometry import Chemin
 
@@ -303,8 +305,20 @@ def amincir(m: np.ndarray, progress: Progress = None) -> np.ndarray:
     Les candidats d'une sous-passe se trouvent en bloc (numpy), puis
     chacun est revérifié sur l'état COURANT avant de partir: en
     parallèle pur, un trait de deux pixels disparaissait en entier."""
-    a = m.copy()
     tour = 0
+    if noyau.actif():
+        # par quelques tours: la barre d'état avance, Annuler agit
+        a = np.array(m, dtype=bool, order='C')
+        while True:
+            n = min(4, 501 - tour)
+            reste = noyau.amincir(a, n)
+            tour += n
+            if progress is not None:
+                _avancer(progress, min(0.55, 0.2 + 0.03 * tour),
+                         "amincissement")
+            if not reste or tour > 500:
+                return a
+    a = m.copy()
     while True:
         change = False
         for passe in (0, 1):
@@ -333,6 +347,10 @@ def _retirer_escaliers(a: np.ndarray) -> np.ndarray:
     """Les coins d'escalier qui ne relient rien: un pixel dont les
     voisins se touchent déjà entre eux s'en va (le trait reste
     connexe et devient 8-connexe, sans faux carrefours)."""
+    if noyau.actif():
+        a = np.array(a, dtype=bool, order='C')
+        noyau.retirer_escaliers(a)
+        return a
     a = a.copy()
     for y, x in zip(*np.nonzero(a)):
         y, x = int(y), int(x)

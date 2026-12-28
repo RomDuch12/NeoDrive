@@ -15,6 +15,7 @@ from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
 
 from src import __version__
+from src.core import noyau
 from src.core.tool_library import get_base_dir
 
 LICENCE_LISIBLE = "MIT ou Apache-2.0, au choix"
@@ -59,7 +60,8 @@ class DialogueAPropos(QDialog):
             "<h2 style='color:#89b4fa;'>NeoDrive</h2>"
             f"<p style='color: #a6adc8;'>Version {__version__}</p>"
             "<p>Générateur de programmes SimPl pour Datron</p>"
-            "<p style='color: #a6adc8;'>Créé par RomDuch</p>")
+            "<p style='color: #a6adc8;'>Créé par RomDuch</p>"
+            f"<p style='color: #a6adc8;'>Calculs : {noyau.etat()}</p>")
         self.texte.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.texte)
         self.licence = QLabel(

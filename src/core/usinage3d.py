@@ -38,6 +38,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from src.core import noyau
+
 #: côté maxi de la grille (cases): au-delà, le pas grossit
 CASES_MAX = 360000
 #: pas de grille mini (mm)
@@ -129,6 +131,8 @@ def carte_piece(triangles, grille: Grille, fond: float) -> np.ndarray:
     T = np.asarray(triangles, dtype=float)
     if not len(T):
         return np.full((grille.ny, grille.nx), float(fond))
+    if noyau.actif():
+        return noyau.carte_piece(T, grille, fond)
     pas = grille.pas
     # 1. chaque case dont le CENTRE tombe dans un triangle (vu de
     # dessus) prend la cote du triangle à cet endroit — exact, sans
@@ -195,8 +199,13 @@ def dilater_disque(H, rayon_cases: float, cache=None) -> np.ndarray:
     r = float(rayon_cases)
     ri = int(math.floor(r))
     ny = H.shape[0]
+    if noyau.actif():
+        demis = [(dy, int(math.floor(math.sqrt(max(r * r - dy * dy, 0.0)))))
+                 for dy in range(-ri, ri + 1)]
+        return noyau.dilater(H, [(dy, d, 2 * d + 1) for dy, d in demis])
     cache = {} if cache is None else cache
     sortie = np.full(H.shape, -np.inf)
+    ri = min(ri, ny - 1)        # (un outil plus grand que la grille)
     for dy in range(-ri, ri + 1):
         demi = int(math.floor(math.sqrt(max(r * r - dy * dy, 0.0))))
         if demi not in cache:
@@ -207,6 +216,28 @@ def dilater_disque(H, rayon_cases: float, cache=None) -> np.ndarray:
         else:
             np.maximum(sortie[-dy:], m[:ny + dy], out=sortie[-dy:])
     return sortie
+
+
+def proche(masque, rayon_cases: float) -> np.ndarray:
+    """Les cases à `rayon_cases` au plus d'une case de `masque`: son disque
+    dilaté."""
+    if noyau.actif():
+        d = noyau.distance(~masque)
+        return np.zeros(masque.shape, dtype=bool) if d is None \
+            else d <= float(rayon_cases)
+    return dilater_disque(masque.astype(float), rayon_cases) > 0.5
+
+
+def distance_parois(permis):
+    """La distance (en cases) de chaque case permise à la plus proche case
+    interdite, ou None s'il n'y en a aucune — scipy rendait alors la
+    distance à un point imaginaire, hors de la grille."""
+    if noyau.actif():
+        return noyau.distance(permis)
+    if permis.all():
+        return None
+    from scipy.ndimage import distance_transform_edt
+    return distance_transform_edt(permis)
 
 
 def dilater_balayage(H, rayon_cases: float, le_long_de_y: bool = False):
@@ -225,6 +256,23 @@ def dilater_balayage(H, rayon_cases: float, le_long_de_y: bool = False):
         return c.T, b.T
     r = max(float(rayon_cases), 1e-9)
     ny, nx = H.shape
+    # la rangée dy est touchée si |dy| − ½ < r; sur elle, à s = √(r² −
+    # (|dy| − ½)²) du centre de l'outil
+    n_dy = int(math.ceil(r + 0.5)) - 1
+    rangees = []
+    for dy in range(-n_dy, n_dy + 1):
+        ey = max(abs(dy) - 0.5, 0.0)
+        if ey < r:
+            s = math.sqrt(r * r - ey * ey)
+            # centré sur la case: la case dx est touchée si |dx| − ½ < s;
+            # centré sur le bord: ⌈s⌉ cases de chaque côté
+            rangees.append((dy, int(math.ceil(s + 0.5)) - 1,
+                            int(math.ceil(s)) - 1))
+    if noyau.actif() and nx > 1:
+        return (noyau.dilater(H, [(dy, c, 2 * c + 1) for dy, c, _b
+                                  in rangees]),
+                noyau.dilater(H, [(dy, b, 2 * b + 2) for dy, _c, b
+                                  in rangees], nx - 1))
     centres = np.full((ny, nx), -np.inf)
     bords = np.full((ny, max(nx - 1, 0)), -np.inf)
     cache = {}
@@ -234,18 +282,11 @@ def dilater_balayage(H, rayon_cases: float, le_long_de_y: bool = False):
             cache[demi] = _lignes_max(H, demi)
         return cache[demi]
 
-    # la rangée dy est touchée si |dy| − ½ < r; sur elle, à s = √(r² −
-    # (|dy| − ½)²) du centre de l'outil
-    n_dy = int(math.ceil(r + 0.5)) - 1
-    for dy in range(-n_dy, n_dy + 1):
-        ey = max(abs(dy) - 0.5, 0.0)
-        if ey >= r:
-            continue
-        s = math.sqrt(r * r - ey * ey)
-        # centré sur la case: la case dx est touchée si |dx| − ½ < s
-        mc = lignes(int(math.ceil(s + 0.5)) - 1)
-        # centré sur le bord: ⌈s⌉ cases de chaque côté
-        w = lignes(int(math.ceil(s)) - 1)
+    for dy, demi_c, demi_b in rangees:
+        if abs(dy) >= ny:
+            continue            # (un outil plus grand que la grille)
+        mc = lignes(demi_c)
+        w = lignes(demi_b)
         mb = np.maximum(w[:, :-1], w[:, 1:])
         for sortie, m in ((centres, mc), (bords, mb)):
             if dy >= 0:
@@ -290,7 +331,8 @@ def profil(forme: Dict, d):
     if genre == 'boule':
         return R - np.sqrt(np.clip(R * R - d * d, 0.0, None))
     if genre == 'cone':
-        demi = math.radians(max(1.0, float(forme.get('angle') or 90.0)) / 2)
+        from src.core.enlevement import demi_angle
+        demi = demi_angle(forme)
         rp = max(0.0, float(forme.get('pointe') or 0.0) / 2.0)
         return np.clip(d - rp, 0.0, None) / math.tan(demi)
     return np.zeros_like(d)
@@ -414,7 +456,6 @@ def passes_niveaux(H, S, Zc, grille: Grille, etape: Dict, fond: float,
     H: la pièce; S: la matière qui reste (même grille); Zc: la cote
     mini du centre de l'outil (surépaisseur comprise). Rend
     [{'z', 'points': (N, 2)}] dans l'ordre d'usinage."""
-    from scipy.ndimage import distance_transform_edt
     from src.core import vcarve
     pas = grille.pas
     R = float(etape['forme']['rayon'])
@@ -444,16 +485,25 @@ def passes_niveaux(H, S, Zc, grille: Grille, etape: Dict, fond: float,
         enlever = S > np.maximum(z, H + s) + EPS_MATIERE
         if not enlever.any():
             continue
-        utile = accessible & (dilater_disque(
-            enlever.astype(float), rayon_cases) > 0.5)
+        utile = accessible & proche(enlever, rayon_cases)
         if not utile.any():
             continue
         # la distance aux parois (là où le centre ne peut pas aller)
-        dist = distance_transform_edt(accessible) * pas
-        dmax = float(dist[utile].max())
+        dist = distance_parois(accessible)
         # la première passe longe la paroi au plus près du centre de la
         # première case accessible (là où la carte a été vérifiée)
         cotes = [0.95 * pas]
+        if dist is None:
+            # aucune paroi à cette cote (la pièce est plus bas): on surface.
+            # Les passes suivent le contour de la zone, la première déjà
+            # dans la matière
+            zone = np.pad(utile, 1)
+            dist = distance_parois(zone)[1:-1, 1:-1]
+            cotes = [max(cotes[0], min(lateral, R))]
+        dist = dist * pas
+        dmax = float(dist[utile].max())
+        if cotes[0] >= dmax:
+            cotes = [max(0.95 * pas, dmax - 0.5 * pas)]
         while cotes[-1] + lateral < dmax:
             cotes.append(cotes[-1] + lateral)
         if dmax > cotes[-1] + 0.5 * pas:
@@ -486,7 +536,7 @@ def passes_balayage(H, Zc, grille: Grille, etape: Dict, fond: float,
     R = float(etape['forme']['rayon'])
     lateral = max(pas, float(etape.get('pas_lateral', R * 0.2)))
     le_long_de_y = abs(float(etape.get('angle', 0.0)) % 180 - 90) < 45
-    zone = dilater_disque((H > fond + 1e-6).astype(float), R / pas) > 0.5
+    zone = proche(H > fond + 1e-6, R / pas)
     Z = np.maximum(Zc, fond)
     Zbord = None if Zb is None else np.maximum(Zb, fond)
     if le_long_de_y:
@@ -572,7 +622,7 @@ def zones_raides(H, grille: Grille, fond: float,
     piece = H > fond + 1e-6
     # une paroi droite: le saut d'une case à la voisine
     return (pente >= math.tan(math.radians(pente_min))) & (
-        piece | (dilater_disque(piece.astype(float), 1.5) > 0.5))
+        piece | proche(piece, 1.5))
 
 
 def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
@@ -582,7 +632,6 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
     première passe d'un niveau, celle qui touche la paroi — là où la
     paroi est raide et où il reste de la matière. Rend [{'z', 'points'}]
     du haut vers le bas."""
-    from scipy.ndimage import distance_transform_edt
     from src.core import vcarve
     pas = grille.pas
     R = float(etape['forme']['rayon'])
@@ -593,7 +642,7 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
     if not raides.any():
         return []
     # le centre de l'outil est à un rayon de la paroi
-    pres = dilater_disque(raides.astype(float), (R + 2 * pas) / pas) > 0.5
+    pres = proche(raides, (R + 2 * pas) / pas)
     haut = float(min(S.max(), H.max()))
     niveaux = []
     z = haut - passe_z
@@ -602,7 +651,7 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
         z -= passe_z
     niveaux.append(round(fond + s, 4))
     reste = S > H + s + EPS_MATIERE
-    proche_reste = dilater_disque(reste.astype(float), R / pas + 1) > 0.5
+    proche_reste = proche(reste, R / pas + 1)
     passes = []
     for n, z in enumerate(niveaux):
         vcarve.avancer(progression, n / max(1, len(niveaux)),
@@ -613,7 +662,7 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
         utile = accessible & pres & proche_reste
         if not utile.any():
             continue
-        dist = distance_transform_edt(accessible) * pas
+        dist = distance_parois(accessible) * pas
         for pts in _anneaux(dist, utile, grille, [0.95 * pas])[0]:
             pts = _simplifier(pts, float(etape.get('tolerance', TOLERANCE)))
             if len(pts) >= 2:

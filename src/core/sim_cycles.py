@@ -135,6 +135,11 @@ _VALEUR_SAISIE_RE = re.compile(
 _VARIABLE_RE = re.compile(r'(=\s*)([A-Za-z_]\w*)(?![\w.:\[("])')
 #: les commandes qui remontent l'outil (dans un programme ou une séquence)
 _REMONTEES = ('MoveToParkPosition', 'MoveToSafetyPosition')
+#: en deçà de ce nombre de lignes, une séquence se lit en Python: préparer
+#: l'appel au noyau coûterait plus
+_LIGNES_NOYAU = 100
+#: les lignes « Feed … » différentes que le noyau retient, par séquence
+_FEEDS_NOYAU = 64
 #: les technologies d'avance du manuel (Feed, SetFeedTechnology)
 _TECHNOLOGIES = ('finishing', 'approach', 'plunge', 'ramp', 'roughing')
 _MOUVEMENT_RE = re.compile(r'^(SafeRapid|Rapid|PrePositioning|Line|'
@@ -213,27 +218,33 @@ def recoller(lignes):
     return sortie
 
 
+def sans_sequences(code: str, *mots) -> str:
+    """La part de `code` où chercher des lignes qui portent l'un de ces
+    mots: sans les séquences $$$ de la fin, quand aucun n'y est. (Une
+    expression ancrée en début de ligne coûte 0,2 s sur les 700 000 lignes
+    d'un programme 3D; chercher un mot, 10 ms.)"""
+    fin = code.find('\n$$$')
+    if fin < 0 or any(code.find(m, fin) >= 0 for m in mots):
+        return code
+    return code[:fin + 1]
+
+
 def decouper(code: str):
     """({programme: [lignes]}, {séquence: [lignes]}) d'un module."""
     programmes: Dict[str, List[str]] = {}
     sequences: Dict[str, List[str]] = {}
     courant = None
-    seq = None
     lignes = (code or "").split('\n')
     # les séquences $$$ (gros fichiers) ne sont pas recollées
     debut_seq = next((i for i, l in enumerate(lignes)
                       if l.lstrip().startswith('$$$')), len(lignes))
-    lignes = recoller(lignes[:debut_seq]) + lignes[debut_seq:]
-    for brute in lignes:
+    suite = [l.strip() for l in lignes[debut_seq:]]
+    # (de « $$$ » en « $$$ »: des centaines de milliers de lignes)
+    bornes = [i for i, l in enumerate(suite) if l.startswith('$$$')]
+    for a, b in zip(bornes, bornes[1:] + [len(suite)]):
+        sequences.setdefault(suite[a][3:].strip(), []).extend(suite[a + 1:b])
+    for brute in recoller(lignes[:debut_seq]):
         s = brute.strip()
-        if s.startswith('$$$'):
-            seq = s[3:].strip()
-            sequences.setdefault(seq, [])
-            courant = None
-            continue
-        if seq is not None:
-            sequences[seq].append(s)
-            continue
         m = _PROG_RE.match(s)
         if m:
             courant = m.group(1)
@@ -289,7 +300,8 @@ def cle_de_simulation(code: str) -> tuple:
     # le même texte: rien à relire (23 Mo: 0,2 s), seules les dates comptent
     if _cle_lue[0] is not code:
         chemins = [chemin_local(m.group(2).replace('\\\\', '\\'))
-                   for m in _USERMODULE_RE.finditer(code or "")]
+                   for m in _USERMODULE_RE.finditer(
+                       sans_sequences(code or "", 'usermodule'))]
         _cle_lue = (code, hash(code_utile(code)), chemins)
     dates = []
     for chemin in _cle_lue[2]:
@@ -452,7 +464,8 @@ class Simulation:
         #: — le fichier du poste derrière un chemin écrit pour la machine
         self.modules = {m.group(1): chemin_local(
             m.group(2).replace('\\\\', '\\'))
-            for m in _USERMODULE_RE.finditer(code or "")}
+            for m in _USERMODULE_RE.finditer(
+                sans_sequences(code or "", 'usermodule'))}
         self.brut = brut_du_code(code)
         self.diametres = dict(diametres or {})
         self.formes = dict(formes or {})
@@ -751,21 +764,88 @@ class Simulation:
 
     def _sequence(self, nom):
         """Les mouvements d'une séquence $$$, dans le repère courant."""
-        from src.core import vcarve
-        for brute in self.sequences.get(nom, []):
+        from src.core import noyau, vcarve
+        lignes = self.sequences.get(nom, [])
+        if len(lignes) >= _LIGNES_NOYAU and noyau.actif():
+            self._sequence_noyau(lignes)
+            return
+        for brute in lignes:
             self._lignes_lues += 1
             if self.progression is not None \
                     and self._lignes_lues % 5000 == 0:
                 vcarve.avancer(self.progression, min(
                     0.99, self._lignes_lues / self._lignes_total),
                     "simulation des séquences")
-            s = _sans_commentaire(brute).strip()
-            if s in _REMONTEES:
-                self._remonter()
-            elif s.startswith('Feed'):
-                self._feed(s[4:])
-            elif s:
-                self._mouvement(s)
+            self._ligne_de_sequence(brute)
+
+    def _ligne_de_sequence(self, brute) -> None:
+        s = _sans_commentaire(brute).strip()
+        if s in _REMONTEES:
+            self._remonter()
+        elif s.startswith('Feed'):
+            self._feed(s[4:])
+        elif s:
+            self._mouvement(s)
+
+    def _sequence_noyau(self, lignes) -> None:
+        """`_sequence` par le noyau (Rust): les mouvements simples, qui sont
+        presque tout; il rend les autres lignes, une par une, à Python."""
+        from src.core import noyau, vcarve
+        lecteur = noyau.Lecteur(lignes, self.max_sommets - len(self.x))
+        e = lecteur.etat
+        technologies = []       # ce que chaque « Feed » compris choisit
+        deja = self._lignes_lues
+        while e.ou < len(lecteur.octets):
+            if self.pos is None:
+                # la première position se pose en Python
+                self._ligne_de_sequence(lecteur.ligne())
+                continue
+            e.px, e.py, e.pz = self.pos
+            e.ox, e.oy, e.oz = self.ox, self.oy, self.oz
+            e.mx, e.my = self.mx, self.my
+            e.c, e.s = self._cos_sin()
+            e.avance, e.feed = self.avance, -1
+            e.place = self.max_sommets - len(self.x)
+            code, x, y, z, k, f = lecteur.avancer()
+            self.x += x
+            self.y += y
+            self.z += z
+            self.k += k
+            self.f += f
+            self.o += [self.article] * len(x)
+            self.pos = (e.px, e.py, e.pz)
+            self.avance = e.avance
+            if e.feed >= 0 and technologies[e.feed] is not None:
+                self.technologie = technologies[e.feed]
+            self._lignes_lues = deja + e.lignes
+            vcarve.avancer(self.progression, min(
+                0.99, self._lignes_lues / self._lignes_total),
+                "simulation des séquences")
+            if code == noyau.TRONQUE:
+                self.tronque = True
+                raise _Arret()
+            if code == noyau.A_PYTHON:
+                s = lecteur.ligne()
+                if s.startswith('Feed') and '#' not in s \
+                        and len(technologies) < _FEEDS_NOYAU:
+                    nom, avance = self._effet_feed(s[4:])
+                    technologies.append(nom)
+                    lecteur.feeds.append((
+                        s.encode('utf-8', 'surrogatepass'),
+                        math.nan if avance is None else avance))
+                self._ligne_de_sequence(s)
+        self._lignes_lues = deja + e.lignes
+
+    def _effet_feed(self, texte: str):
+        """(technologie, avance) que choisit cette ligne « Feed … », None
+        pour ce qu'elle laisse comme avant."""
+        avant = (self.technologie, self.avance)
+        self.technologie = self.avance = None
+        try:
+            self._feed(texte)
+            return self.technologie, self.avance
+        finally:
+            self.technologie, self.avance = avant
 
     def _remonter(self) -> None:
         """Le parking et la position de sécurité: l'outil remonte."""
@@ -1693,16 +1773,17 @@ class Simulation:
     def resultat(self) -> Dict:
         xs, ys, zs, ks = self.x, self.y, self.z, self.k
         longueur = 0.0
-        for i in range(1, len(xs)):
-            if ks[i] == COUPE:
-                longueur += math.dist((xs[i - 1], ys[i - 1], zs[i - 1]),
-                                      (xs[i], ys[i], zs[i]))
+        bornes = bornes_coupe = None
         if xs:
-            bornes = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
-            zc = [z for z, k in zip(zs, ks) if k == COUPE]
-            bornes_coupe = (min(zc), max(zc)) if zc else None
-        else:
-            bornes = bornes_coupe = None
+            import numpy as np
+            P = np.array([xs, ys, zs], dtype=np.float64)
+            coupe = np.asarray(ks) == COUPE
+            pas = np.sqrt((np.diff(P, axis=1) ** 2).sum(axis=0))
+            longueur = float(pas[coupe[1:]].sum())
+            bornes = tuple(float(v) for a in P for v in (a.min(), a.max()))
+            zc = P[2][coupe]
+            if len(zc):
+                bornes_coupe = (float(zc.min()), float(zc.max()))
         return {'x': xs, 'y': ys, 'z': zs, 'k': ks, 'outil': self.o,
                 'avance': self.f,
                 'cycles': dict(self.cycles), 'tronque': self.tronque,
@@ -1830,7 +1911,8 @@ def taille_avec_modules(code: str) -> int:
     (usermodule): ce qu'une simulation aura vraiment à dérouler."""
     import os
     total = len(code or "")
-    for m in _USERMODULE_RE.finditer(code or ""):
+    for m in _USERMODULE_RE.finditer(
+            sans_sequences(code or "", 'usermodule')):
         try:
             total += os.path.getsize(chemin_local(
                 m.group(2).replace('\\\\', '\\')))

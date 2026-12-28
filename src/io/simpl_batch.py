@@ -9,6 +9,8 @@ import re
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
+from src.core.sim_cycles import sans_sequences
+
 _HISTORY_HEADER = "# --- Historique NeoDrive ---"
 
 
@@ -347,8 +349,24 @@ def analyse_preparee(code: str) -> dict:
     """Ce que `analyze_subprogram` relit dans TOUT le fichier, calculé
     une fois pour tous ses sous-programmes."""
     return {'lines': code.split('\n'),
-            'sequences': set(_SEQUENCES_RE.findall(code)),
-            'declared': set(_DECLARES_RE.findall(code))}
+            'sequences': noms_sequences(code),
+            'declared': set(_DECLARES_RE.findall(
+                sans_sequences(code, 'program')))}
+
+
+def noms_sequences(code: str) -> set:
+    """Les noms des séquences $$$ du fichier (de « $$$ » en « $$$ »: pas
+    une expression à essayer sur chacune de ses lignes)."""
+    noms = set()
+    a = 0 if code.startswith('$$$') else code.find('\n$$$') + 1
+    while a or code.startswith('$$$'):
+        m = _SEQUENCES_RE.match(code, a)
+        if m:
+            noms.add(m.group(1))
+        a = code.find('\n$$$', a) + 1
+        if not a:
+            break
+    return noms
 
 
 def analyze_subprogram(code: str, name: str,

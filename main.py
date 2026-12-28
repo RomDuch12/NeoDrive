@@ -766,6 +766,30 @@ def autocontrole() -> int:
         assert _voulus <= _formats, \
             f"formats d'image perdus: {sorted(_voulus - _formats)}"
         etapes.append(f"images ({len(_formats)} formats)")
+        # round 34: le noyau de calcul en Rust — chargé, et qui rend la
+        # même chose que Python: une séquence simulée, sa matière enlevée
+        from src.core import noyau as _noyau, enlevement as _enl
+        _spirale = "\n".join(
+            f"Line X={0.05 * i * math.cos(i / 9):.4f} "
+            f"Y={0.05 * i * math.sin(i / 9):.4f} Z=-1" for i in range(300))
+        _code = ("export program Main\n    SEQUENCE_1\nendprogram\nend\n"
+                 f"$$$ SEQUENCE_1\nRapid X=0 Y=0 Z=1\n{_spirale}\n")
+
+        def _calculer():
+            _r = _sc.simuler(_code)
+            _b = _enl.Brut(-16, 16, -16, 16, -3, 0, pas=0.2)
+            _b.appliquer(_r, dict.fromkeys(
+                set(_r['outil']), {'forme': 'boule', 'rayon': 1.0}))
+            return _r['x'], _b.h
+        _x, _h = _calculer()
+        with _noyau.coupe():
+            _x_py, _h_py = _calculer()
+        assert len(_x) == 301 and _x == _x_py and \
+            abs(_h.min() + 1.0) < 1e-3 and \
+            abs(_h - _h_py).max() < 1e-9, "noyau de calcul: écart avec Python"
+        assert _noyau.actif() or not os.path.isfile(_noyau.chemin()) or \
+            os.environ.get('NEODRIVE_SANS_NOYAU'), _noyau.etat()
+        etapes.append(f"calculs: {_noyau.etat()}")
         # round 32: NeoDrive est sous licence MIT ou Apache-2.0; l'exe
         # voyage avec ses licences et celles de tout ce qu'il embarque
         # (Qt sous LGPL-3.0…): sans elles, tools/publier.py ne publie pas

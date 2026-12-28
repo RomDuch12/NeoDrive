@@ -103,6 +103,7 @@ version, licence). En bref:
 | pypdf, psutil, pycparser, contourpy | BSD-3-Clause |
 | cryptography | Apache-2.0 ou BSD-3-Clause |
 | typing_extensions | PSF-2.0 |
+| la bibliothèque standard de Rust (dans `neodrive_noyau.dll`, le noyau de calcul de NeoDrive) | MIT ou Apache-2.0, au choix |
 | le chargeur de PyInstaller | GPL-2.0 avec exception (sans effet sur le programme) |
 
 Le tableau à jour est celui de `licences/LISEZ-MOI.txt`: s'il manque un
@@ -123,7 +124,9 @@ reconstruire:
    `data/`);
 2. `pip install -r requirements.txt pyinstaller`, avec la version de
    PySide6 / Qt de votre choix;
-3. `python -m PyInstaller --noconfirm --clean neodrive.spec` → `dist/`.
+3. `python -m PyInstaller --noconfirm --clean neodrive.spec` → `dist/`
+   (avec [Rust](https://rustup.rs) installé, ou `NEODRIVE_SANS_NOYAU=1`
+   pour s'en passer).
 
 Sources de Qt: https://download.qt.io/ — de PySide6:
 https://code.qt.io/cgit/pyside/pyside-setup.git/

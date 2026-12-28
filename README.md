@@ -46,6 +46,18 @@ python main.py --autocontrole     # contrôle de l'installation
 
 Python 3.13, Windows 10/11.
 
+Les calculs longs (simulation, enlèvement de matière, usinage 3D, image de
+la vue 3D) passent par un noyau en Rust, `noyau/`. Il est facultatif : sans
+lui, NeoDrive fait les mêmes calculs en Python, plus lentement
+(« À propos » dit lequel sert).
+
+```bash
+python tools/construire_noyau.py  # → src/core/neodrive_noyau.dll
+```
+
+Il faut [Rust](https://rustup.rs) et les outils C++ de Visual Studio ; aucune
+autre dépendance.
+
 ## Construire l'exe
 
 ```bash
@@ -55,7 +67,9 @@ dist/NeoDrive.exe --autocontrole
 python tools/publier.py           # → versions/NeoDrive-x.y.z-portable.zip
 ```
 
-La construction copie à côté de l'exe les licences de tout ce qu'il
+La construction refait d'abord le noyau s'il n'est pas à jour ; sans Rust,
+`NEODRIVE_SANS_NOYAU=1` construit un exe qui calcule en Python.
+Elle copie à côté de l'exe les licences de tout ce qu'il
 embarque (`licences/`, voir [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) ;
 Qt y est utilisé sous LGPL-3.0, et la version portable emporte ces
 sources pour le reconstruire avec une autre version de Qt.

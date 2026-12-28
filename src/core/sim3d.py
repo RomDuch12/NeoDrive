@@ -34,6 +34,8 @@ _MAX_POINTS_ARC = 64
 #: angle maxi d'une corde d'arc
 _PAS_ANGLE_MAX = math.radians(15.0)
 EPS = 1e-9
+#: en deçà, lire en Python coûte moins que préparer l'appel au noyau
+_LIGNES_NOYAU = 100
 
 
 def _lignes_de_sequence(code: str, sequence: str) -> List[str]:
@@ -71,6 +73,8 @@ def _points_arc(x0, y0, z0, x1, y1, z1, cx, cy, horaire: bool,
     a0 = math.atan2(y0 - cy, x0 - cx)
     a1 = math.atan2(y1 - cy, x1 - cx)
     balayage = a1 - a0
+    if not (math.isfinite(r) and math.isfinite(balayage)):
+        return [(x1, y1, z1)]   # « dX=1e999 »: un fichier abîmé
     if horaire:
         if balayage >= -EPS:
             balayage -= 2.0 * math.pi
@@ -96,6 +100,29 @@ def _points_arc(x0, y0, z0, x1, y1, z1, cx, cy, horaire: bool,
     return points
 
 
+def _parcours_noyau(lignes, max_sommets: int, tolerance: float):
+    """`parcours_3d` de ces lignes par le noyau (Rust), ou None: une ligne
+    n'a pas la forme simple, tout se lit en Python."""
+    from src.core import noyau
+    if len(lignes) < _LIGNES_NOYAU or not noyau.actif():
+        return None
+    lu = noyau.parcours(lignes, max_sommets, tolerance)
+    if lu is None:
+        return None
+    x, y, z, k, n_moves, n_arcs, pas, longueur = lu
+    bornes = bornes_coupe = None
+    if len(x):
+        bornes = tuple(float(v) for a in (x, y, z)
+                       for v in (a.min(), a.max()))
+        zc = z[k == COUPE]
+        if len(zc):
+            bornes_coupe = (float(zc.min()), float(zc.max()))
+    return {'x': x.tolist(), 'y': y.tolist(), 'z': z.tolist(),
+            'k': k.tolist(), 'n_moves': n_moves, 'n_arcs': n_arcs,
+            'pas': pas, 'longueur_coupe': longueur, 'bornes': bornes,
+            'bornes_coupe': bornes_coupe}
+
+
 def parcours_3d(code: str, sequence: str = "", max_sommets: int = 60000,
                 tolerance: float = 0.01, progression=None) -> Dict:
     """Le parcours d'une séquence, en 3D.
@@ -110,6 +137,10 @@ def parcours_3d(code: str, sequence: str = "", max_sommets: int = 60000,
     plus."""
     from src.core import vcarve
     lignes = _lignes_de_sequence(code or "", sequence or "")
+    res = _parcours_noyau(lignes, max_sommets, tolerance)
+    if res is not None:
+        vcarve.avancer(progression, 1.0, "parcours lu")
+        return res
     # reconnues une fois: compter, puis relire pour lire, faisait le travail
     # deux fois
     mouvements = [m for m in map(_MOVE_RE.match, map(str.strip, lignes)) if m]

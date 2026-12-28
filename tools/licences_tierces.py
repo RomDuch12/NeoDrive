@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import construire_noyau  # noqa: E402
 from inventaire_exe import entrees_du_toc  # noqa: E402
 
 BUILD = os.path.join(RACINE, "build", "neodrive")
@@ -71,6 +72,8 @@ PRECISIONS = {
     "PyInstaller":
         "GPL-2.0-or-later avec exception (le chargeur de l'exe ne "
         "contamine pas le programme)",
+    "Rust (bibliothèque standard)":
+        "MIT ou Apache-2.0, au choix (dans neodrive_noyau.dll)",
     "Microsoft C/C++ Runtime":
         "redistribuables Microsoft (conditions dans Python/LICENSE.txt)",
 }
@@ -78,6 +81,9 @@ PYTHON = "Python"
 PYINSTALLER = "PyInstaller"
 RUNTIME_MS = "Microsoft C/C++ Runtime"
 NEODRIVE = "NeoDrive"
+# le noyau de calcul (noyau/) est à NeoDrive, mais il emporte la
+# bibliothèque standard de Rust
+RUST = "Rust (bibliothèque standard)"
 
 
 def _chemin(p: str) -> str:
@@ -175,6 +181,8 @@ def attribuer(entrees, table: dict, racine: str = RACINE,
                 compter(PYTHON, version=_version_python())
         elif _dans(chemin, racine):
             compter(NEODRIVE)
+            if base == construire_noyau.CIBLE.name:
+                compter(RUST, version=construire_noyau.version_rust())
         elif base.startswith(("api-ms-win-", "ucrtbase", "vcruntime",
                               "msvcp", "concrt")):
             compter(RUNTIME_MS)
@@ -293,6 +301,8 @@ def poser(dist_dir: str = DIST, build: str = BUILD, racine: str = RACINE,
             texte_python = os.path.join(sys.base_prefix, "LICENSE.txt")
             if os.path.isfile(texte_python):
                 a_copier["LICENSE.txt"] = texte_python
+        if nom == RUST:
+            a_copier.update(construire_noyau.licences_rust())
         for rel in COMPLEMENTS.get(nom, ()):
             a_copier[rel] = os.path.join(complements, rel)
         licence = PRECISIONS.get(nom) or " / ".join(sorted(

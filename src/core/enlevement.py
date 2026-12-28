@@ -23,6 +23,7 @@ colonne percée de part en part laisse un trou.
 """
 
 import math
+import time
 from typing import Dict, Optional
 
 import numpy as np
@@ -277,6 +278,9 @@ class Brut:
         outils = res.get('outil') or [''] * n
         defaut = {'forme': 'plate', 'rayon': 1.0}
         debut = max(1, self.applique)
+        if self._appliquer_noyau(res, formes, debut, fin, progression):
+            self.applique = max(self.applique, fin)
+            return
         total = max(1, fin - debut)
         court2 = (self.SEGMENT_COURT * self.pas) ** 2
         # (par identité: les formes vivent le temps de cette boucle)
@@ -302,6 +306,50 @@ class Brut:
                 table = tables[id(forme)] = self._table_de(forme)
             self._passer_court(table, x0, y0, z0, dx, dy, z1, L2)
         self.applique = max(self.applique, fin)
+
+    #: ce que dure un appel au noyau, à peu près (s): la barre d'état avance
+    #: et Annuler agit entre deux
+    DUREE_APPEL = 0.05
+
+    def _appliquer_noyau(self, res, formes: Dict, debut: int, fin: int,
+                         progression) -> bool:
+        """`appliquer` des sommets debut…fin - 1 par le noyau (Rust), des
+        dizaines de fois plus vite. Faux: à faire en Python."""
+        from src.core import noyau, sim3d, vcarve
+        h = self.h
+        if not noyau.actif() or h.dtype != np.float64 \
+                or not h.flags.c_contiguous or not h.flags.writeable:
+            return False
+        if debut >= fin:
+            return True
+        a = debut - 1
+        noms = (res.get('outil') or [''] * fin)[a:fin]
+        outils = []
+        for nom in dict.fromkeys(noms):
+            forme = formes.get(nom) or {'forme': 'plate', 'rayon': 1.0}
+            outils.append(noyau.outil(
+                forme, max(1e-3, float(forme.get('rayon', 1.0)))))
+        if None in outils:
+            return False
+        rangs = sim3d.codes_outils(noms)
+        x, y, z = (np.asarray(res[c][a:fin], dtype=np.float64)
+                   for c in 'xyz')
+        coupe = np.asarray(res['k'][a:fin]) == sim3d.COUPE
+        i, lot, total = 1, 2000, fin - a
+        while i < total:
+            vcarve.avancer(progression, i / total, "enlèvement de matière")
+            j = min(total, i + lot)
+            t = time.perf_counter()
+            # (le premier sommet du morceau n'est qu'un départ)
+            noyau.enlever(self, x[i - 1:j], y[i - 1:j], z[i - 1:j],
+                          coupe[i - 1:j], rangs[i - 1:j], outils)
+            t = time.perf_counter() - t
+            i = j
+            if t < self.DUREE_APPEL / 2:
+                lot *= 2
+            elif t > self.DUREE_APPEL * 2:
+                lot = max(500, lot // 2)
+        return True
 
     # ── mesures ──
 
@@ -440,6 +488,14 @@ class Brut:
         return np.where(intact[:, None], haut, usine)
 
 
+def demi_angle(forme: Dict) -> float:
+    """Le demi-angle (radians) d'un cône, de 1° à 180° de pointe: au-delà,
+    une faute de saisie, sa pente devenait négative et l'outil creusait
+    loin sous le brut."""
+    angle = float(forme.get('angle') or 90.0)
+    return math.radians(min(180.0, max(1.0, angle)) / 2)
+
+
 def _profil(d, forme: Dict, R: float):
     """Hauteur de la surface de l'outil au-dessus de sa pointe, à la
     distance d de l'axe (inf hors de l'outil)."""
@@ -448,7 +504,7 @@ def _profil(d, forme: Dict, R: float):
     if genre == 'boule':
         h = R - np.sqrt(np.clip(R * R - d * d, 0.0, None))
     elif genre == 'cone':
-        demi = math.radians(max(1.0, float(forme.get('angle') or 90.0)) / 2)
+        demi = demi_angle(forme)
         rp = max(0.0, float(forme.get('pointe') or 0.0) / 2.0)
         h = np.clip(d - rp, 0.0, None) / math.tan(demi)
     else:

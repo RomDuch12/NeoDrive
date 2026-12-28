@@ -247,10 +247,30 @@ def _imports_pe(chemin):
     return noms
 
 
+# ──────────────────────────────────────────────────────────────
+#  Le noyau de calcul (Rust, noyau/): construit s'il n'est pas à jour
+# ──────────────────────────────────────────────────────────────
+# Sans lui NeoDrive calcule juste, mais bien plus lentement: le build
+# s'arrête plutôt que de livrer un exe lent sans le dire. Pour s'en
+# passer (pas de Rust sur ce poste): NEODRIVE_SANS_NOYAU=1.
+import sys as _sys
+_sys.path.insert(0, os.path.join(base_dir, 'tools'))
+import construire_noyau as _noyau
+NOYAU = []
+if os.environ.get('NEODRIVE_SANS_NOYAU', '') in ('', '0'):
+    if not _noyau.construire():
+        raise SystemExit(
+            "[NeoDrive] le noyau de calcul (noyau/) ne s'est pas construit. "
+            "Installer Rust (https://rustup.rs), ou construire sans lui: "
+            "NEODRIVE_SANS_NOYAU=1 (calculs en Python, plus lents)")
+    NOYAU = [(str(_noyau.CIBLE), '.')]
+else:
+    print("[NeoDrive] exe SANS noyau de calcul (NEODRIVE_SANS_NOYAU)")
+
 a = Analysis(
     ['main.py'],
     pathex=[base_dir],
-    binaries=[],
+    binaries=NOYAU,
     datas=datas_list,
     hiddenimports=[
         'ezdxf',
@@ -348,6 +368,7 @@ a = Analysis(
         'src.io.vecteur.dwg',           # DWG par convertisseur
         'scipy.optimize',               # solveur des contraintes
         'src.gui.dialogs.trace_image_dialog',
+        'src.core.noyau',               # le noyau de calcul (ctypes)
         'ssl',
         'src.core.catalogue_datron',
         'src.core.coupe_datron',
@@ -540,8 +561,6 @@ for _texte in ('LICENSE.txt', 'LICENSE-MIT.txt', 'LICENSE-APACHE.txt',
 # les licences de ce que l'exe embarque (Python, Qt sous LGPL-3.0,
 # numpy…): dist/licences/, un dossier par composant + LISEZ-MOI.txt;
 # s'il manque un texte, l'autocontrôle de l'exe refuse la publication
-import sys as _sys
-_sys.path.insert(0, os.path.join(base_dir, 'tools'))
 import licences_tierces as _licences
 _bilan = _licences.poser(
     _dist, globals().get('workpath',

@@ -6,6 +6,7 @@ Reverse-engineering basique des commandes SimPl les plus courantes.
 import re
 from typing import Dict, Optional
 from src.core.program_model import ProgramModel, OperationInstance, ProjectSettings
+from src.core.sim_cycles import sans_sequences
 from src.core.tool_library import ToolLibrary
 from src.operations.registry import OperationRegistry
 
@@ -290,6 +291,29 @@ def program_from_metadata(data: dict, tool_library: ToolLibrary,
     return program
 
 
+_TETE_SEQUENCE_RE = re.compile(r'\$\$\$\s*(\S+)[ \t]*\n')
+
+
+def _blocs_de_sequences(content: str) -> dict:
+    """{nom: son bloc « $$$ … »} d'un fichier, de ligne « $$$ » en ligne
+    « $$$ » (une expression paresseuse avançait lettre par lettre: 1 s sur
+    25 Mo)."""
+    blocs = {}
+    a = 0 if content.startswith('$$$') else content.find('\n$$$') + 1
+    while a or content.startswith('$$$'):
+        m = _TETE_SEQUENCE_RE.match(content, a)
+        if m is None:
+            suivant = content.find('\n$$$', a)
+        else:
+            suivant = content.find('\n$$$ ', m.end() - 1)
+            fin = len(content) if suivant < 0 else suivant + 1
+            blocs[m.group(1)] = content[a:fin].rstrip('\n')
+        if suivant < 0:
+            break
+        a = suivant + 1
+    return blocs
+
+
 def import_simpl_as_blocks(filepath: str,
                            tool_library: ToolLibrary) -> ProgramModel:
     """Charge un SimPl externe comme suite d'opérations « bloc ».
@@ -343,10 +367,7 @@ def import_simpl_as_blocks(filepath: str,
              s.workpiece_max_z) = valeurs
 
     # Blocs $$$ du fichier, pour les rattacher à leur sous-programme
-    seq_blocks = {}
-    for m in re.finditer(r'^\$\$\$\s*(\S+)[ \t]*\n(.*?)(?=^\$\$\$ |\Z)',
-                         content, re.MULTILINE | re.DOTALL):
-        seq_blocks[m.group(1)] = m.group(0).rstrip('\n')
+    seq_blocks = _blocs_de_sequences(content)
 
     # Références d'outils: `Tool name="X"` ne dit pas QUEL outil
     # charger. La référence vient de tools.json (par le nom) ou, à
@@ -374,7 +395,8 @@ def import_simpl_as_blocks(filepath: str,
                        'Pattern', 'Engrave', 'DateTimeModule')}
     for mot in ('using', 'import'):
         noms = []
-        for liste in re.findall(r'^%s\s+([^#\n]+)' % mot, content, re.M):
+        for liste in re.findall(r'^%s\s+([^#\n]+)' % mot,
+                                sans_sequences(content, mot), re.M):
             noms += [x.strip() for x in liste.split(',') if x.strip()]
         # `using DialogUtilities`: ses commandes s'écrivent sans préfixe,
         # l'`import` commun du programme généré ne suffit pas
@@ -406,8 +428,8 @@ def import_simpl_as_blocks(filepath: str,
     # « usermodule UM_DESSUS="network:X:\Gabarits\Dessus.simpl" »: le
     # Main appelle UM_DESSUS, programme d'un AUTRE fichier
     usermodules = dict(re.findall(
-        r'^[ \t]*usermodule\s+(\w+)\s*=\s*"([^"]*)"', content,
-        re.MULTILINE))
+        r'^[ \t]*usermodule\s+(\w+)\s*=\s*"([^"]*)"',
+        sans_sequences(content, 'usermodule'), re.MULTILINE))
     instructions = sb.main_statements(content)
 
     def _bloc_de(block) -> str:
