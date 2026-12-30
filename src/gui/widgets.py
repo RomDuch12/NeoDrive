@@ -16,10 +16,44 @@ cinquantaine:
 côté du champ, avec `etiquette_unite`.
 """
 
-from PySide6.QtCore import QEvent, QTimer
+from PySide6.QtCore import QEvent, QPointF, QTimer
+from PySide6.QtGui import QColor, QPainter, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QDoubleSpinBox, QLabel, QSpinBox
+    QAbstractSpinBox, QDoubleSpinBox, QLabel, QPushButton, QSpinBox,
+    QToolButton
 )
+
+
+class _FlecheDeMenu:
+    """Un bouton qui ouvre un menu porte sa flèche dans le coin bas
+    droit, dessinée ici.
+
+    Celle de Qt est masquée par le thème: Qt 6.11 en a changé la forme
+    et la place, elle tombait sur l'icône des boutons de 28 px."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.menu() is None:
+            return
+        from src.gui.theme import COLORS
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QColor(0, 0, 0, 0))
+        p.setBrush(QColor(
+            COLORS['text' if self.isEnabled() else 'text_dim']))
+        x, y = self.width() - 3.0, self.height() - 3.0
+        p.drawPolygon(QPolygonF([QPointF(x - 6.0, y - 3.5),
+                                 QPointF(x, y - 3.5),
+                                 QPointF(x - 3.0, y)]))
+        p.end()
+
+
+class BoutonMenu(_FlecheDeMenu, QPushButton):
+    """QPushButton à menu."""
+
+
+class BoutonOutilMenu(_FlecheDeMenu, QToolButton):
+    """QToolButton à menu."""
 
 
 class _PriseTotale:

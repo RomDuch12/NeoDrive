@@ -83,6 +83,34 @@ def _disque(rayon_cases: float) -> Tuple[np.ndarray, np.ndarray]:
     return dj[garde], di[garde]
 
 
+def hors_courses(res: Dict, machine: Dict) -> List[Dict]:
+    """Les axes où le parcours est plus ÉTENDU que la course de la
+    machine: [{'axe', 'etendue', 'course', 'de', 'a'}].
+
+    Où la pièce est posée sur la table, NeoDrive ne le sait pas (c'est le
+    palpage qui le dit): seul ce qui ne tient nulle part est signalé.
+    Sommets de COUPE seulement, en X et Y: les approches et les hauteurs
+    de dégagement simulées sont en partie supposées."""
+    from src.core import machine as mc
+    from src.core.sim3d import COUPE
+    m = mc.normaliser(machine)
+    coupe = np.asarray(res.get('k') or [], dtype=int) == COUPE
+    # (le genre est celui du segment qui ARRIVE: son départ compte aussi)
+    coupe[:-1] |= coupe[1:]
+    sortie = []
+    for axe, cle in (('X', 'course_x'), ('Y', 'course_y')):
+        valeurs = np.asarray(res.get(axe.lower()) or [], dtype=float)
+        if len(coupe) == len(valeurs):
+            valeurs = valeurs[coupe]
+        if len(valeurs) < 2:
+            continue
+        de, a = float(valeurs.min()), float(valeurs.max())
+        if a - de > float(m[cle]) + TOLERANCE:
+            sortie.append({'axe': axe, 'etendue': a - de,
+                           'course': float(m[cle]), 'de': de, 'a': a})
+    return sortie
+
+
 def verifier(res: Dict, depassements: Dict[str, float], machine: Dict,
              obstacles: Sequence[Tuple[str, np.ndarray]] = (),
              brut=None, formes: Dict = None, depassement_defaut: float = 20.0,
@@ -102,7 +130,8 @@ def verifier(res: Dict, depassements: Dict[str, float], machine: Dict,
     ys = np.asarray(res.get('y') or [], dtype=float)
     zs = np.asarray(res.get('z') or [], dtype=float)
     n = len(xs)
-    sortie = {'evenements': [], 'sommets': n, 'duree': 0.0}
+    sortie = {'evenements': [], 'sommets': n, 'duree': 0.0,
+              'courses': hors_courses(res, machine)}
     if n < 2:
         return sortie
     outils = list(res.get('outil') or [''] * n)
@@ -210,6 +239,13 @@ def verifier(res: Dict, depassements: Dict[str, float], machine: Dict,
 def resume(rapport: Dict) -> str:
     """« ⚠ 2 collisions: écrou de pince contre l'étau (X… Y… Z…) … »."""
     ev = rapport.get('evenements') or []
+    courses = [f"⚠ Hors course: le parcours va de {c['axe']} {c['de']:.1f} "
+               f"à {c['a']:.1f} ({c['etendue']:.1f} mm), la machine a "
+               f"{c['course']:.0f} mm en {c['axe']}"
+               for c in rapport.get('courses') or []]
+    if courses:
+        reste = resume({**rapport, 'courses': []})
+        return "\n".join(courses + [reste])
     if not ev:
         return (f"Aucune collision de la broche ni du porte-outil "
                 f"({rapport.get('sommets', 0)} sommets vérifiés)")

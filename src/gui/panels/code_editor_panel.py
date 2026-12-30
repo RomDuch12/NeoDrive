@@ -1090,7 +1090,8 @@ class CodeEditorPanel(QWidget):
         # côte imposaient une colonne plus large que l'écran
         from PySide6.QtWidgets import QToolButton
         from src.gui.icons import get_button_icon
-        self.fold_btn = QToolButton()
+        from src.gui.widgets import BoutonOutilMenu
+        self.fold_btn = BoutonOutilMenu()
         self.fold_btn.setIcon(get_button_icon("fold", 18))
         self.fold_btn.setToolTip("Pliage du code")
         self.fold_btn.setPopupMode(
@@ -1121,6 +1122,7 @@ class CodeEditorPanel(QWidget):
         self.copy_btn = QPushButton("")
         self.copy_btn.setIcon(get_button_icon("copy", 18))
         self.copy_btn.setToolTip("Copier tout le code")
+        self.copy_btn.setProperty("etroit", True)
         self.copy_btn.setFixedWidth(34)
         self.copy_btn.clicked.connect(self._copy_all)
         toolbar.addWidget(self.copy_btn)
@@ -1143,6 +1145,7 @@ class CodeEditorPanel(QWidget):
         # le dossier du dernier export, ouvert d'un clic
         self.dossier_export_btn = QPushButton("")
         self.dossier_export_btn.setIcon(get_button_icon("open_file", 18))
+        self.dossier_export_btn.setProperty("etroit", True)
         self.dossier_export_btn.setFixedWidth(34)
         self.dossier_export_btn.setToolTip(
             "Ouvrir le dossier du dernier export SimPl")

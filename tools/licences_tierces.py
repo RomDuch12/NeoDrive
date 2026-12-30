@@ -165,7 +165,10 @@ def attribuer(entrees, table: dict, racine: str = RACINE,
             c.versions.add(version)
 
     for nom, source, genre in entrees:
-        if genre in ("OPTION", "PYZ") or not source:
+        # « - »: un paquet sans fichier (espace de noms), rien à licencier.
+        # Pris pour un chemin, il tombait dans le dossier COURANT: à
+        # NeoDrive ou à personne, selon d'où l'outil était lancé
+        if genre in ("OPTION", "PYZ") or not source or source == "-":
             continue
         chemin = _chemin(source)
         dist = table.get(chemin)

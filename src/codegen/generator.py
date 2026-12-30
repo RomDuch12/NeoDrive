@@ -238,6 +238,7 @@ class SimPlGenerator:
         from src.operations.gravure_2d5 import chainer
         chainer(self.program.operations, self.tool_lib)
         muettes = self._ecarter_operations_muettes()
+        self._ids_ecartees = {op.id for op in muettes}
         try:
             self.code_marque = self._generer()
         finally:
@@ -278,6 +279,15 @@ class SimPlGenerator:
         self.ops_sans_parcours = []
         self.ops_a_calculer = []
         muettes = []
+        # un Tracé sans géométrie, un Ébavurage de contours sans contour:
+        # le programme appelait une séquence qui n'y était pas
+        for op in self.program.operations:
+            raison = self._sans_geometrie(op) if op.enabled else ""
+            if raison:
+                op.enabled = False
+                muettes.append(op)
+                self.ops_sans_parcours.append(
+                    (op.name or op.operation_type, raison))
         from src.core.vcarve import sous_progression
         candidates = [op for op in self.program.operations
                       if op.enabled
@@ -310,11 +320,35 @@ class SimPlGenerator:
                 self.ops_sans_parcours.append((nom, raison))
         return muettes
 
+    @staticmethod
+    def _sans_geometrie(op) -> str:
+        """Pourquoi un Tracé ou un Ébavurage n'a rien à parcourir, ou
+        ""."""
+        try:
+            if op.operation_type == "ebavurage":
+                from src.operations.ebavurage import Ebavurage
+                if Ebavurage.forme(op.params) == "Contours" \
+                        and not Ebavurage.contours(op.params):
+                    return "aucun contour choisi"
+            elif op.operation_type == "trace":
+                from src.operations.trace import Trace
+                if op.params.get('manual_seq') and str(
+                        op.params.get('frozen_seq', '') or '').strip():
+                    return ""
+                if not Trace.z_levels(op.params) or not any(
+                        len(p) >= 2 for p in Trace.chemins(
+                            op.params, op.x, op.y, op.points)):
+                    return "tracé sans géométrie"
+        except Exception:
+            pass                # (illisible: la génération le dira)
+        return ""
+
     def _generer(self) -> str:
         # Les noms des séquences d'abord — c'est eux qu'on lit sur la
         # machine —, puis ceux des sous-programmes, qui les évitent:
         # un sous-programme et une séquence de même nom, à la casse
         # près, font refuser le programme.
+        self._resoudre_reprises()
         self._assign_sequence_names()
         self._assign_prog_names()
 
@@ -378,7 +412,9 @@ class SimPlGenerator:
                     bloc_params['_name'] = self._get_prog_name(op)
                     bloc_params['_sequence_unique'] = \
                         self._seq_name_for(op)
-                    body = BlocSimpl.body(bloc_params)
+                    body = self._renommer(
+                        BlocSimpl.body(bloc_params),
+                        self._noms_repris.get(op.id) or {})
                     if body.strip():
                         parts.append("")
                         parts.append(body.rstrip())
@@ -494,6 +530,10 @@ class SimPlGenerator:
                     continue
                 parts.append(
                     SequenceDatron.build_sequence_block(seq_params))
+        # celles qu'appellent les lignes du Main reprises, telles quelles
+        for bloc in self._sequences_reprises.values():
+            parts.append("")
+            parts.append(bloc.rstrip())
         parts.append("")
 
         code = self._apply_machine_limits("\n".join(parts))
@@ -642,12 +682,26 @@ class SimPlGenerator:
             pdict.pop('modified', None)
             # Alléger: sequence_code est déjà dans le bloc $$$ du
             # fichier → référence au nom du bloc à la place
+            # — quand ce bloc est écrit: celui d'une opération désactivée
+            # ne l'est pas, son code reste ici (il se perdait, et
+            # l'opération rouverte était vide)
+            ecartees = getattr(self, '_ids_ecartees', ())
             for op, opd in zip(self.program.operations,
                                pdict.get('operations', [])):
                 params = opd.get('params', {})
-                if params.get('sequence_code'):
+                if op.id in ecartees:
+                    # écartée de CE fichier (rien à graver), pas
+                    # désactivée par l'utilisateur
+                    opd['enabled'] = True
+                if params.get('sequence_code') \
+                        and op.id in self._seq_names:
                     params['sequence_code'] = ''
                     params['_seq_from_block'] = self._seq_name_for(op)
+                noms = getattr(self, '_noms_repris', {}).get(op.id)
+                if noms and params.get('_sequences'):
+                    params['_seqs_du_bloc'] = {
+                        n: noms[n] for n in params.pop('_sequences')
+                        if n in noms}
             if empreinte:
                 from src.io.simpl_importer import CLE_EMPREINTE
                 pdict[CLE_EMPREINTE] = empreinte
@@ -678,8 +732,10 @@ class SimPlGenerator:
         qui le suit (hors lignes vides et commentaires) est un palpage.
         Son Z est libre — celui du formulaire —, pas la somme
         strokeRapidZ + strokeCuttingZ des usinages."""
-        for ligne in lignes[i + 1:]:
-            t = ligne.strip()
+        # (par l'indice: une tranche recopiait tout le programme à chaque
+        # SafeRapid)
+        for k in range(i + 1, len(lignes)):
+            t = lignes[k].strip()
             if not t or t.startswith('#'):
                 continue
             return bool(cls._MESURE_RE.match(t))
@@ -820,6 +876,73 @@ class SimPlGenerator:
         base = int(getattr(tool, 'rpm', 0) or 0)
         return int(base * rpm_mult) if rpm_mult != 1.0 else base
 
+    def _resoudre_reprises(self) -> None:
+        """Ce que les lignes du Main et les blocs repris emportent de
+        leur fichier, en plus de leur propre code:
+        {op.id: {nom d'origine: nom écrit}} dans `_noms_repris`, les
+        programmes et les blocs « $$$ » à écrire (une fois chacun) dans
+        `_programmes_repris` et `_sequences_reprises`.
+
+        Deux fichiers importés ont presque toujours leur `Operation_1` et
+        leur `SEQUENCE_1`: de même nom mais pas de même contenu, le
+        second est renommé — il usinait sinon la séquence du premier."""
+        self._noms_repris: Dict[str, Dict[str, str]] = {}
+        self._programmes_repris: Dict[str, str] = {}
+        self._sequences_reprises: Dict[str, str] = {}
+        signatures: Dict[str, tuple] = {}
+        mot = re.compile(r'[A-Za-z_]\w*')
+        for op in self.program.operations:
+            if not op.enabled or op.operation_type not in (
+                    "lignes_main", "bloc_simpl"):
+                continue
+            programmes = {str(n): str(c) for n, c in
+                          (op.params.get('_programmes') or {}).items()
+                          if str(c).strip()}
+            sequences = {str(n): str(c) for n, c in
+                         (op.params.get('_sequences') or {}).items()
+                         if str(c).strip()}
+            textes = {**sequences, **programmes}
+            appels = {n: {m for m in mot.findall(c) if m in textes} - {n}
+                      for n, c in programmes.items()}
+
+            def signature(nom):
+                """Le texte de tout ce que `nom` entraîne."""
+                vus, a_voir = [], [nom]
+                while a_voir:
+                    n = a_voir.pop()
+                    if n not in vus:
+                        vus.append(n)
+                        a_voir += sorted(appels.get(n, ()))
+                return tuple((n, textes[n]) for n in vus)
+            noms = {}
+            for nom in textes:
+                sig, ecrit, k = signature(nom), nom, 2
+                while signatures.get(ecrit.lower(), sig) != sig:
+                    ecrit, k = f"{nom}_{k}", k + 1
+                signatures[ecrit.lower()] = sig
+                noms[nom] = ecrit
+            self._noms_repris[op.id] = noms
+            for nom, corps in programmes.items():
+                self._programmes_repris.setdefault(
+                    noms[nom], self._renommer(corps, noms))
+            for nom, bloc in sequences.items():
+                if noms[nom] not in self._sequences_reprises:
+                    if noms[nom] != nom:
+                        bloc = re.sub(r'^\$\$\$[ \t]*\S+',
+                                      f"$$$ {noms[nom]}", bloc, count=1)
+                    self._sequences_reprises[noms[nom]] = bloc
+
+    @staticmethod
+    def _renommer(code: str, noms: Dict[str, str]) -> str:
+        """Le code, ses noms changés selon {avant: après} — ni dans les
+        textes entre guillemets, ni dans les commentaires."""
+        change = {a: b for a, b in noms.items() if a != b}
+        if not change:
+            return code
+        motif = re.compile(r'("[^"\n]*"|#[^\n]*)|\b('
+                           + "|".join(map(re.escape, change)) + r')\b')
+        return motif.sub(lambda m: m.group(1) or change[m.group(2)], code)
+
     #: noms que la machine réserve
     _NOMS_RESERVES = ('main',)
 
@@ -830,11 +953,10 @@ class SimPlGenerator:
         pris = {n.lower() for n in self._NOMS_RESERVES}
         for nom in getattr(self, '_seq_names', {}).values():
             pris.add(str(nom).lower())
-        # les programmes que des lignes du Main reprises appellent
-        for op in self.program.operations:
-            if op.enabled and op.operation_type == "lignes_main":
-                pris |= {str(n).lower() for n in
-                         op.params.get('_programmes') or {}}
+        # les programmes et les séquences que des lignes du Main
+        # reprises appellent
+        for repris in ('_programmes_repris', '_sequences_reprises'):
+            pris |= {n.lower() for n in getattr(self, repris, {})}
         return pris
 
     def _assign_prog_names(self):
@@ -1009,6 +1131,10 @@ class SimPlGenerator:
         params['_name'] = self._get_um_name(op)
         params['_x'] = getattr(op, 'x', 0.0)
         params['_y'] = getattr(op, 'y', 0.0)
+        if op.operation_type == "lignes_main":
+            params['code'] = self._renommer(
+                str(params.get('code', '') or ''),
+                getattr(self, '_noms_repris', {}).get(op.id) or {})
         return params
 
     def _op_params(self, op) -> dict:
@@ -1204,7 +1330,11 @@ class SimPlGenerator:
         déclarations et deux blocs $$$ homonymes (programme invalide).
         Le nom unique est utilisé partout: déclaration, appel, bloc."""
         self._seq_names = {}
-        used = set()
+        # (celles des lignes du Main gardent leur nom: leurs programmes
+        # l'écrivent)
+        used = {n.lower() for repris in ('_sequences_reprises',
+                                         '_programmes_repris')
+                for n in getattr(self, repris, {})}
         for op in self._sequence_ops():
             default = self.SEQ_DEFAUTS.get(
                 op.operation_type, "SEQUENCE_1")
@@ -1243,13 +1373,17 @@ class SimPlGenerator:
                 continue
             p = op.params or {}
             if op.operation_type == "lignes_main":
-                body = str(p.get('code', '') or '')
+                # (et les outils des programmes que ces lignes appellent)
+                body = "\n".join([str(p.get('code', '') or ''), *map(
+                    str, (p.get('_programmes') or {}).values())])
             else:
                 try:
                     from src.operations.bloc_simpl import BlocSimpl
                     body = BlocSimpl.body(p)
                 except Exception:
                     body = str(p.get('body', '') or '')
+                body = "\n".join([body, *map(
+                    str, (p.get('_programmes') or {}).values())])
             origines = p.get('_descriptions') or {}
             # Un bloc peut employer PLUSIEURS outils (changement en
             # cours de sous-programme): les lister tous
@@ -1366,10 +1500,12 @@ class SimPlGenerator:
         lines = []
         # Déclarations des séquences Datron embarquées (avant using)
         seq_ops = self._sequence_ops()
-        if seq_ops:
+        if seq_ops or self._sequences_reprises:
             lines.append("")
             for op in seq_ops:
                 lines.append(f"sequence {self._seq_name_for(op)}")
+            for nom in self._sequences_reprises:
+                lines.append(f"sequence {nom}")
         # les modules qu'un programme importé déclarait en `using`
         # (ses blocs appellent leurs commandes sans préfixe): ceux-là
         # sortent de la ligne `import` commune
@@ -1414,8 +1550,8 @@ class SimPlGenerator:
                 if um_line not in declares:
                     declares.add(um_line)
                     lines.append(um_line)
-            elif op.operation_type == "lignes_main":
-                # les usermodule que les lignes reprises nomment
+            elif op.operation_type in ("lignes_main", "bloc_simpl"):
+                # les usermodule que les lignes et les blocs nomment
                 for um_line in op.params.get('_usermodules') or []:
                     if um_line not in declares:
                         declares.add(um_line)
@@ -2764,8 +2900,8 @@ class SimPlGenerator:
             z_sur = float(m.group(1)) if m else None
         except ValueError:
             z_sur = None
-        for ligne in reversed(lignes[:i]):
-            t = ligne.strip()
+        for k in range(i - 1, -1, -1):
+            t = lignes[k].strip()
             if not t or t.startswith('#'):
                 continue
             mot = t.split(None, 1)[0].split('(', 1)[0]
@@ -3293,20 +3429,12 @@ class SimPlGenerator:
 
     def _build_askfor_programs(self) -> str:
         """Génère les sous-programmes AskFor si nécessaire."""
-        parts = []
-        programmes_repris = set()
+        # d'abord les programmes du fichier d'origine que les lignes du
+        # Main et les blocs repris appellent (« result = AskFor »)
+        parts = [corps.rstrip() for corps in
+                 self._programmes_repris.values()]
         for op in self.program.operations:
             if not op.enabled:
-                continue
-            if op.operation_type == "lignes_main":
-                # les programmes du fichier d'origine que ses lignes
-                # du Main appellent (« result = AskFor »), une fois
-                for nom, corps in (op.params.get('_programmes')
-                                   or {}).items():
-                    if nom.lower() not in programmes_repris \
-                            and str(corps).strip():
-                        programmes_repris.add(nom.lower())
-                        parts.append(str(corps).rstrip())
                 continue
             if op.operation_type == "retournement_piece":
                 from src.operations.retournement_piece import \

@@ -40,7 +40,10 @@ class BlocSimpl(AbstractOperation):
     #: compare aux réglages, et l'appel en motif se réémet — perdus à
     #: l'enregistrement, un bloc appelé 2 × 2 n'usinait plus qu'une
     #: pièce une fois le projet rouvert
-    PARAMS_DURABLES = ('_kind', '_function', '_tool', '_tool_comment',
+    #: (dont ce que son corps appelle d'autre dans son fichier: voir
+    #: `LignesMain`)
+    PARAMS_DURABLES = ('_programmes', '_sequences', '_usermodules',
+                       '_kind', '_function', '_tool', '_tool_comment',
                        '_article', '_rpm_origin', '_feeds', '_params',
                        '_call', '_descriptions', '_modules')
 

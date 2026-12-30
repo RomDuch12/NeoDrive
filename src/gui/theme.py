@@ -286,10 +286,48 @@ THEMES = {
 # ── Tailles de police disponibles ──
 FONT_SIZES = {
     "Petit": 11,
+    "Réduit": 12,
     "Normal": 13,
+    "Moyen": 14,
     "Grand": 15,
     "Très grand": 17,
 }
+
+# ── Densités d'affichage ──
+# Ce que chacune règle, en pixels: la police proposée avec elle et les
+# espacements. « Normale » est l'affichage d'origine, au pixel près.
+# Les hauteurs fixes écrites dans les formulaires (champs de 22 à 26 px)
+# ne suivent pas: les champs de saisie gardent donc leur marge en
+# « Aérée » — agrandir TOUT, c'est l'échelle (plus bas).
+DENSITES = {
+    "Compacte": {
+        'police': 12, 'bouton': (3, 10), 'bouton_min': 20,
+        'champ': (2, 6), 'combo_min': 20, 'case': 16,
+        'item': 3, 'item_marge': 1, 'onglet': (4, 10),
+        'groupe': (10, 9), 'entete': 3, 'menu_item': (3, 20, 3, 8),
+        'ligne_ope': 10,
+    },
+    "Normale": {
+        'police': 13, 'bouton': (6, 16), 'bouton_min': 24,
+        'champ': (5, 8), 'combo_min': 24, 'case': 18,
+        'item': 8, 'item_marge': 2, 'onglet': (8, 16),
+        'groupe': (12, 16), 'entete': 6, 'menu_item': None,
+        'ligne_ope': 24,
+    },
+    "Aérée": {
+        'police': 14, 'bouton': (8, 18), 'bouton_min': 28,
+        'champ': (5, 8), 'combo_min': 26, 'case': 20,
+        'item': 11, 'item_marge': 3, 'onglet': (11, 20),
+        'groupe': (14, 20), 'entete': 9, 'menu_item': (8, 28, 8, 12),
+        'ligne_ope': 34,
+    },
+}
+DENSITE_DEFAUT = "Normale"
+
+# ── Échelles de l'interface (%) ──
+# Tout ensemble: textes, champs, boutons, icônes. Qt la fixe à la
+# création de l'application: elle s'applique au démarrage suivant.
+ECHELLES = (80, 90, 100, 110, 125, 150)
 
 # ── Couleurs actives (mises à jour par apply_theme) ──
 COLORS = dict(THEMES["Mocha"])
@@ -298,11 +336,62 @@ COLORS = dict(THEMES["Mocha"])
 THEME_NAMES = list(THEMES.keys())
 
 
-def _generate_stylesheet(c: dict, font_size: int = 13) -> str:
+def _fleche(couleur: str) -> str:
+    """La flèche des listes. Le triangle fait de bordures (l'astuce du
+    CSS) n'est pas compris par Qt: il en faisait un carré plein."""
+    return _trait("fleche", couleur, ((6, 13), (20, 28), (34, 13)))
+
+
+def _trait(nom: str, couleur: str, points) -> str:
+    """La règle QSS « image: … » d'un petit dessin au trait (cadre de
+    40): un PNG fait une fois par couleur, dans le dossier temporaire.
+    Sans dossier où écrire: pas d'image."""
+    import tempfile
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QImage, QPainter, QPen
+    try:
+        dossier = os.path.join(tempfile.gettempdir(), "NeoDrive-theme")
+        os.makedirs(dossier, exist_ok=True)
+        chemin = os.path.join(
+            dossier, f"{nom}-{couleur.lstrip('#').lower()}.png")
+        if not os.path.isfile(chemin) or not os.path.getsize(chemin):
+            image = QImage(40, 40, QImage.Format.Format_ARGB32)
+            image.fill(Qt.GlobalColor.transparent)
+            p = QPainter(image)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor(couleur), 6, Qt.PenStyle.SolidLine,
+                          Qt.PenCapStyle.RoundCap,
+                          Qt.PenJoinStyle.RoundJoin))
+            p.drawPolyline([QPointF(x, y) for x, y in points])
+            p.end()
+            # écrit à part puis renommé: deux NeoDrive qui démarrent
+            # ensemble ne lisent jamais un fichier à moitié fait
+            brouillon = f"{chemin}.{os.getpid()}"
+            if not image.save(brouillon, "PNG"):
+                return "image: none;"
+            os.replace(brouillon, chemin)
+        return 'image: url("%s");' % chemin.replace("\\", "/")
+    except OSError:
+        return "image: none;"
+
+
+def _generate_stylesheet(c: dict, font_size: int = 13,
+                         densite: str = DENSITE_DEFAUT) -> str:
     """Génère le stylesheet complet à partir d'une palette de couleurs."""
+    d = DENSITES.get(densite) or DENSITES[DENSITE_DEFAUT]
+    bouton_v, bouton_h = d['bouton']
+    champ_v, champ_h = d['champ']
+    onglet_v, onglet_h = d['onglet']
+    groupe_marge, groupe_haut = d['groupe']
+    menu_item = ""
+    if d['menu_item']:
+        menu_item = ("\nQMenu::item {\n    padding: "
+                     + " ".join(f"{v}px" for v in d['menu_item']) + ";\n}\n")
     fs = font_size
     fs_title = fs + 1
     fs_mono = fs
+    fleche = _fleche(c['text'])
+    coche = _trait("coche", c['bg'], ((8, 21), (17, 30), (33, 11)))
 
     return f"""
 QMainWindow, QDialog {{
@@ -335,7 +424,7 @@ QMenu {{
     border-radius: 6px;
     padding: 4px;
 }}
-
+{menu_item}
 QMenu::item:selected {{
     background-color: {c['surface_hover']};
     border-radius: 4px;
@@ -359,9 +448,27 @@ QPushButton {{
     color: {c['text']};
     border: 1px solid {c['surface_hover']};
     border-radius: 6px;
-    padding: 6px 16px;
+    padding: {bouton_v}px {bouton_h}px;
     font-weight: bold;
-    min-height: 24px;
+    min-height: {d['bouton_min']}px;
+}}
+
+QPushButton::menu-indicator, QToolButton::menu-indicator {{
+    image: none;
+    width: 0px;
+    height: 0px;
+}}
+
+/* les petits boutons à taille fixe: sans les marges des autres, qui
+   repoussaient leur icône hors du cadre */
+QPushButton[petit="true"] {{
+    padding: 0px;
+    min-height: 0px;
+}}
+/* étroits, mais à la hauteur de leurs voisins */
+QPushButton[etroit="true"] {{
+    padding-left: 0px;
+    padding-right: 0px;
 }}
 
 QPushButton:hover {{
@@ -404,7 +511,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox {{
     color: {c['text']};
     border: 1px solid {c['surface_hover']};
     border-radius: 6px;
-    padding: 5px 8px;
+    padding: {champ_v}px {champ_h}px;
     selection-background-color: {c['accent']};
     selection-color: {c['bg']};
 }}
@@ -418,8 +525,8 @@ QComboBox {{
     color: {c['text']};
     border: 1px solid {c['surface_hover']};
     border-radius: 6px;
-    padding: 5px 8px;
-    min-height: 24px;
+    padding: {champ_v}px {champ_h}px;
+    min-height: {d['combo_min']}px;
 }}
 
 QComboBox:hover {{
@@ -432,10 +539,9 @@ QComboBox::drop-down {{
 }}
 
 QComboBox::down-arrow {{
-    image: none;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 6px solid {c['text']};
+    {fleche}
+    width: 10px;
+    height: 10px;
     margin-right: 8px;
 }}
 
@@ -453,14 +559,15 @@ QCheckBox {{
 }}
 
 QCheckBox::indicator {{
-    width: 18px;
-    height: 18px;
+    width: {d['case']}px;
+    height: {d['case']}px;
     border-radius: 4px;
     border: 2px solid {c['surface_hover']};
     background-color: {c['surface']};
 }}
 
 QCheckBox::indicator:checked {{
+    {coche}
     background-color: {c['accent']};
     border-color: {c['accent']};
 }}
@@ -478,8 +585,8 @@ QListWidget::item {{
     background-color: {c['bg']};
     color: {c['text']};
     border-radius: 4px;
-    padding: 8px;
-    margin: 2px 0;
+    padding: {d['item']}px;
+    margin: {d['item_marge']}px 0;
 }}
 
 QListWidget::item:selected {{
@@ -574,7 +681,7 @@ QTabBar::tab {{
     color: {c['text_muted']};
     border: 1px solid {c['border']};
     border-bottom: none;
-    padding: 8px 16px;
+    padding: {onglet_v}px {onglet_h}px;
     margin-right: 2px;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
@@ -596,8 +703,8 @@ QGroupBox {{
     color: {c['text']};
     border: 1px solid {c['border']};
     border-radius: 8px;
-    margin-top: 12px;
-    padding-top: 16px;
+    margin-top: {groupe_marge}px;
+    padding-top: {groupe_haut}px;
     font-weight: bold;
 }}
 
@@ -630,7 +737,7 @@ QHeaderView::section {{
     background-color: {c['bg_alt']};
     color: {c['text']};
     border: 1px solid {c['border']};
-    padding: 6px;
+    padding: {d['entete']}px;
 }}
 
 QTableWidget {{
@@ -685,18 +792,21 @@ def _build_palette(c: dict) -> QPalette:
 # ── État courant ──
 _current_theme = "Mocha"
 _current_font_size = 13
+_current_densite = DENSITE_DEFAUT
+_echelle_active = 100
 
 
 def apply_theme(app: QApplication, theme_name: str = "Mocha",
-                font_size: int = 13):
+                font_size: int = 13, densite: str | None = None):
     """Applique un thème à l'application.
 
     Args:
         app: l'instance QApplication
         theme_name: nom du thème (clé de THEMES)
         font_size: taille de police en px
+        densite: clé de DENSITES; None garde la densité en cours
     """
-    global COLORS, _current_theme, _current_font_size
+    global COLORS, _current_theme, _current_font_size, _current_densite
 
     # Les icônes sont des pixmaps peints avec l'ANCIENNE palette:
     # les garder en cache après un changement de thème les figerait
@@ -711,12 +821,14 @@ def apply_theme(app: QApplication, theme_name: str = "Mocha",
 
     _current_theme = theme_name
     _current_font_size = font_size
+    if densite in DENSITES:
+        _current_densite = densite
 
     c = THEMES[theme_name]
     COLORS.clear()
     COLORS.update(c)
 
-    stylesheet = _generate_stylesheet(c, font_size)
+    stylesheet = _generate_stylesheet(c, font_size, _current_densite)
     app.setStyleSheet(stylesheet)
     app.setPalette(_build_palette(c))
 
@@ -724,6 +836,7 @@ def apply_theme(app: QApplication, theme_name: str = "Mocha",
     settings = reglages_qt()
     settings.setValue("theme/name", theme_name)
     settings.setValue("theme/font_size", font_size)
+    settings.setValue("theme/densite", _current_densite)
 
 
 def get_current_theme() -> str:
@@ -734,6 +847,56 @@ def get_current_theme() -> str:
 def get_current_font_size() -> int:
     """Retourne la taille de police active."""
     return _current_font_size
+
+
+def get_current_densite() -> str:
+    """La densité d'affichage active (clé de DENSITES)."""
+    return _current_densite
+
+
+def hauteur_ligne_operation(hauteur_police: int) -> int:
+    """Hauteur d'une ligne de la liste des opérations.
+
+    Calculée ici et non demandée à Qt: d'une version à l'autre il ne
+    compte pas les marges de la feuille de style de la même façon
+    (41 px sous Qt 6.10, 53 sous 6.11, pour la même feuille)."""
+    return max(hauteur_police, 16) + DENSITES[_current_densite]['ligne_ope']
+
+
+def load_saved_densite() -> str:
+    nom = reglages_qt().value("theme/densite", DENSITE_DEFAUT)
+    return nom if nom in DENSITES else DENSITE_DEFAUT
+
+
+def lire_echelle() -> int:
+    """L'échelle enregistrée (%), 100 si elle est absente ou inconnue."""
+    try:
+        valeur = int(reglages_qt().value("theme/echelle", 100))
+    except (ValueError, TypeError):
+        return 100
+    return valeur if valeur in ECHELLES else 100
+
+
+def enregistrer_echelle(valeur: int) -> None:
+    if valeur in ECHELLES:
+        reglages_qt().setValue("theme/echelle", int(valeur))
+
+
+def echelle_active() -> int:
+    """L'échelle avec laquelle NeoDrive a démarré."""
+    return _echelle_active
+
+
+def poser_echelle() -> int:
+    """Donne à Qt l'échelle enregistrée. À appeler AVANT de créer la
+    QApplication. Un QT_SCALE_FACTOR déjà posé sur le poste l'emporte."""
+    global _echelle_active
+    if os.environ.get('QT_SCALE_FACTOR'):
+        return _echelle_active
+    _echelle_active = lire_echelle()
+    if _echelle_active != 100:
+        os.environ['QT_SCALE_FACTOR'] = str(_echelle_active / 100)
+    return _echelle_active
 
 
 def load_saved_theme() -> tuple:
@@ -761,5 +924,5 @@ DARK_STYLESHEET = _generate_stylesheet(THEMES["Mocha"], 13)
 def apply_dark_theme(app: QApplication):
     """Rétro-compatibilité: charge le thème sauvegardé ou Mocha par défaut."""
     name, size = load_saved_theme()
-    apply_theme(app, name, size)
+    apply_theme(app, name, size, load_saved_densite())
 

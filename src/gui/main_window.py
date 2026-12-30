@@ -37,7 +37,7 @@ from src.gui.panels.dxf_editor_panel import DxfEditorPanel
 from src.gui.panels.circle_ops_panel import CircleOpsPanel
 from src.gui.dialogs.tool_manager_dialog import ToolManagerPanel
 from src.gui.dialogs.program_browser_dialog import ProgramBrowserDialog
-from src.gui.widgets import SpinCote, SpinEntier
+from src.gui.widgets import BoutonMenu, SpinCote, SpinEntier
 
 
 # ──── Panneau Fichier inline (remplace col1) ────
@@ -668,8 +668,9 @@ class ParametersPanel(QScrollArea):
 
         # ── Apparence ──
         from src.gui.theme import (
-            THEME_NAMES, FONT_SIZES, get_current_theme,
-            get_current_font_size)
+            DENSITES, ECHELLES, THEME_NAMES, FONT_SIZES,
+            get_current_densite, get_current_theme,
+            get_current_font_size, lire_echelle)
         from src.gui.panels.operations_panel import NoScrollComboBox \
             as _NoScrollCombo
         appearance_group = QGroupBox("Apparence")
@@ -686,6 +687,21 @@ class ParametersPanel(QScrollArea):
         # Signal connecté dans MainWindow._setup_ui()
         appearance_form.addRow("Thème:", self._theme_combo)
 
+        # Densité: espacements et police, tout de suite
+        self._densite_combo = _NoScrollCombo()
+        for nom in DENSITES:
+            self._densite_combo.addItem(nom)
+        self._densite_combo.setCurrentText(get_current_densite())
+        self._densite_combo.setToolTip(
+            "L'espace entre les choses, et la police qui va avec "
+            "(réglable ensuite à part):\n"
+            "Compacte: plus d'opérations et de champs à l'écran.\n"
+            "Normale: l'affichage d'origine.\n"
+            "Aérée: des lignes, boutons et onglets plus hauts, "
+            "faciles à viser.")
+        # Signal connecté dans MainWindow._setup_ui()
+        appearance_form.addRow("Densité:", self._densite_combo)
+
         self._font_combo = _NoScrollCombo()
         current_fs = get_current_font_size()
         for label, size in FONT_SIZES.items():
@@ -695,6 +711,26 @@ class ParametersPanel(QScrollArea):
                     self._font_combo.count() - 1)
         # Signal connecté dans MainWindow._setup_ui()
         appearance_form.addRow("Police:", self._font_combo)
+
+        # Échelle: tout ensemble, au démarrage suivant
+        self._echelle_combo = _NoScrollCombo()
+        for pourcent in ECHELLES:
+            self._echelle_combo.addItem(f"{pourcent} %", pourcent)
+        self._echelle_combo.setCurrentIndex(
+            self._echelle_combo.findData(lire_echelle()))
+        self._echelle_combo.setToolTip(
+            "Agrandit ou réduit toute l'interface: textes, champs, "
+            "boutons et icônes ensemble.\n"
+            "S'ajoute à la mise à l'échelle de Windows. Appliquée au "
+            "prochain démarrage de NeoDrive.")
+        self._echelle_combo.currentIndexChanged.connect(
+            self._on_echelle_changed)
+        appearance_form.addRow("Échelle:", self._echelle_combo)
+        self._echelle_note = QLabel("")
+        self._echelle_note.setWordWrap(True)
+        self._echelle_note.setStyleSheet("color: #f9e2af; font-size: 11px;")
+        appearance_form.addRow(self._echelle_note)
+        self._maj_note_echelle()
 
         # Épaisseur des traits du canvas, en PIXELS: constante quel
         # que soit le zoom (pinceaux cosmétiques)
@@ -1980,6 +2016,18 @@ class ParametersPanel(QScrollArea):
         self._update_safe_rapid_label()
         self._on_app_settings_changed()
 
+    def _on_echelle_changed(self, _index: int = 0):
+        from src.gui.theme import enregistrer_echelle
+        enregistrer_echelle(self._echelle_combo.currentData())
+        self._maj_note_echelle()
+
+    def _maj_note_echelle(self):
+        from src.gui.theme import echelle_active
+        voulue = self._echelle_combo.currentData()
+        self._echelle_note.setVisible(voulue != echelle_active())
+        self._echelle_note.setText(
+            f"{voulue} %: au prochain démarrage de NeoDrive.")
+
     def _on_app_settings_changed(self):
         """Sauvegarde les paramètres app."""
         self._app_settings['path_replace_from'] = self._path_from.text()
@@ -3091,8 +3139,9 @@ class MainWindow(QMainWindow):
         reglage = self.params_panel._app_settings.get('formulaire_separe')
         if isinstance(reglage, int) and 0 <= reglage <= 2:
             self.separer_formulaire(True, reglage, memoriser=False)
-        self._btn_dispositions = QPushButton("")
+        self._btn_dispositions = BoutonMenu("")
         self._btn_dispositions.setIcon(get_button_icon("grid", 14))
+        self._btn_dispositions.setProperty("petit", True)
         self._btn_dispositions.setMaximumHeight(22)
         self._btn_dispositions.setMaximumWidth(28)
         self._btn_dispositions.setToolTip(
@@ -3397,6 +3446,8 @@ class MainWindow(QMainWindow):
             self._on_theme_changed)
         self.params_panel._font_combo.currentIndexChanged.connect(
             self._on_font_size_changed)
+        self.params_panel._densite_combo.currentTextChanged.connect(
+            self._on_densite_changed)
 
     def _couleurs_outils_changees(self, *args):
         canvas = getattr(self.dxf_panel, 'canvas', None)
@@ -6083,6 +6134,23 @@ class MainWindow(QMainWindow):
                 if self.operations_panel.param_form._current_op:
                     self.operations_panel.param_form.load_operation(
                         self.operations_panel.param_form._current_op)
+
+    def _on_densite_changed(self, nom: str):
+        """Applique la densité, et la police qui va avec."""
+        from src.gui.theme import DENSITES, apply_theme, get_current_theme
+        app = QApplication.instance()
+        if app is None or nom not in DENSITES:
+            return
+        taille = DENSITES[nom]['police']
+        combo = self.params_panel._font_combo
+        combo.blockSignals(True)
+        combo.setCurrentIndex(combo.findData(taille))
+        combo.blockSignals(False)
+        apply_theme(app, get_current_theme(), taille, nom)
+        self.operations_panel.op_list.scheduleDelayedItemsLayout()
+        if self.operations_panel.param_form._current_op:
+            self.operations_panel.param_form.load_operation(
+                self.operations_panel.param_form._current_op)
 
     def _on_expert_toggle(self, checked: bool):
         self._expert_mode = checked

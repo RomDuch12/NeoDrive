@@ -32,9 +32,10 @@ class LignesMain(AbstractOperation):
     REQUIRES_TOOL = False
     REQUIRES_COORDINATES = False
     SUPPORTS_MULTI_POINT = False
-    #: les programmes et usermodule du fichier d'origine que les
-    #: lignes nomment ({nom: corps}, lignes « usermodule … »)
-    PARAMS_DURABLES = ('_programmes', '_usermodules', '_descriptions',
+    #: les programmes, les séquences et les usermodule du fichier
+    #: d'origine que les lignes nomment ({nom: corps}, {nom: bloc « $$$ »},
+    #: lignes « usermodule … »)
+    PARAMS_DURABLES = ('_programmes', '_sequences', '_usermodules', '_descriptions',
                        '_outil_en_place', '_modules')
 
     @classmethod
@@ -143,6 +144,9 @@ class LignesMain(AbstractOperation):
             return None
         programmes = [str(c) for c in
                       (params.get('_programmes') or {}).values()]
+        # (les blocs « $$$ » en dernier: ils courent jusqu'au suivant)
+        programmes += [str(c) for c in
+                       (params.get('_sequences') or {}).values()]
         cle = (code, tuple(programmes),
                tuple(sorted((diametres or {}).items())))
         if cle in cls._PARCOURS:

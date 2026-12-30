@@ -257,6 +257,7 @@ def program_from_metadata(data: dict, tool_library: ToolLibrary,
     program.settings = ProjectSettings.from_dict(
         data.get('settings', {}))
     from src.core.program_model import operation_depuis_dict
+    blocs = None
     for op_data in data.get('operations', []):
         if not isinstance(op_data, dict):
             continue
@@ -264,6 +265,16 @@ def program_from_metadata(data: dict, tool_library: ToolLibrary,
         op = operation_depuis_dict(op_data, tool_library.tools)
         if op is None:
             continue
+        # les séquences des lignes du Main: {leur nom d'origine: celui de
+        # leur bloc dans ce fichier}
+        reprises = op.params.pop('_seqs_du_bloc', None)
+        if isinstance(reprises, dict) and content:
+            if blocs is None:
+                blocs = _blocs_de_sequences(content)
+            op.params['_sequences'] = {
+                nom: re.sub(r'^\$\$\$[ \t]*\S+', lambda _m: f"$$$ {nom}",
+                            blocs[ecrit], count=1)
+                for nom, ecrit in reprises.items() if ecrit in blocs}
         blk = op.params.pop('_seq_from_block', '')
         if blk and content and not op.params.get('sequence_code'):
             m = re.search(
@@ -439,7 +450,9 @@ def import_simpl_as_blocks(filepath: str,
             return block['name']
         return ''
 
-    blocs = {_bloc_de(b) for b in instructions} - {''}
+    # (un appel en sourdine n'écrit pas son sous-programme: celui qui
+    # l'appelle par ailleurs l'emporte avec lui)
+    blocs = {_bloc_de(b) for b in instructions if not b.get('muted')} - {''}
 
     def _definitions(code: str):
         """Les programmes du fichier et les usermodule que des lignes
@@ -469,7 +482,12 @@ def import_simpl_as_blocks(filepath: str,
                        and n not in blocs and n not in programmes]
         modules = [f'usermodule {um}="{chemin}"'
                    for um, chemin in usermodules.items() if um in mots]
-        return programmes, modules
+        # les séquences qu'appellent ces lignes et ces programmes (« Contour
+        # # Ø6 Pz1.5 », Contour appelant SEQUENCE_1): sans leur
+        # bloc « $$$ », le programme régénéré appelait une séquence absente
+        sequences = {n: bloc for n, bloc in seq_blocks.items()
+                     if n in mots}
+        return programmes, modules, sequences
 
     from src.operations.lignes_main import LignesMain
     en_cours: list = []
@@ -492,12 +510,15 @@ def import_simpl_as_blocks(filepath: str,
             code = LignesMain.mettre_en_forme(en_cours)
             op = OperationInstance("lignes_main",
                                    LignesMain.nom_pour(en_cours))
-            programmes, modules = _definitions(code)
-            descriptions = _descriptions_de(code)
+            programmes, modules, sequences = _definitions(code)
+            descriptions = _descriptions_de(
+                "\n".join([code, *programmes.values()]))
             op.params = {'code': code, 'source_file': fname,
                          '_programmes': programmes,
                          '_usermodules': modules,
                          '_descriptions': descriptions}
+            if sequences:
+                op.params['_sequences'] = sequences
             if modules_du_fichier:
                 op.params['_modules'] = modules_du_fichier
             if en_place[0] and not sb.TOOL_PRIS_RE.search(code):
@@ -567,6 +588,23 @@ def import_simpl_as_blocks(filepath: str,
             '_call': block['raw'].strip().lstrip('#').strip(),
             '_descriptions': _descriptions_de(body),
         }
+        # ce que son corps appelle d'autre: un programme externe
+        # (« UM_Essai »), un sous-programme que le Main n'appelle pas
+        # lui-même, une seconde séquence
+        programmes, modules, sequences = _definitions(body)
+        programmes.pop(name, None)
+        propre = info['sequence'] if info['kind'] == 'sequence' else ''
+        if propre and not any(re.search(r'\b%s\b' % re.escape(propre), c)
+                              for c in programmes.values()):
+            sequences.pop(propre, None)
+        for cle, valeur in (('_programmes', programmes),
+                            ('_usermodules', modules),
+                            ('_sequences', sequences)):
+            if valeur:
+                op.params[cle] = valeur
+        if programmes:
+            op.params['_descriptions'] = _descriptions_de(
+                "\n".join([body, *programmes.values()]))
         if modules_du_fichier:
             op.params['_modules'] = modules_du_fichier
         from src.operations.bloc_simpl import BlocSimpl

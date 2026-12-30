@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QTransform
 
 from src.gui.dxf.dxf_canvas import DxfCanvas
-from src.gui.widgets import SpinCote, etiquette_unite
+from src.gui.widgets import BoutonMenu, SpinCote, etiquette_unite
 
 
 class _NoScrollSpin(SpinCote):
@@ -481,7 +481,7 @@ class DxfEditorPanel(QWidget):
 
         # Retouches du dessin (CADCraft / VectorCraft, MIT)
         from PySide6.QtWidgets import QMenu
-        self.retouches_btn = QPushButton("Retouches")
+        self.retouches_btn = BoutonMenu("Retouches")
         self.retouches_btn.setStyleSheet(_tb)
         self.retouches_btn.setToolTip(
             "Nettoyer, décaler, arrondir, chanfreiner, unir… les "
@@ -596,7 +596,7 @@ class DxfEditorPanel(QWidget):
 
         # Le dessin paramétrique: les contraintes (boîte Dessin)
         from src.core import contraintes as _cg
-        self.contraintes_btn = QPushButton("Contraintes")
+        self.contraintes_btn = BoutonMenu("Contraintes")
         self.contraintes_btn.setStyleSheet(_tb)
         self.contraintes_btn.setToolTip(
             "Dessin paramétrique: horizontale, verticale, parallèles, "
@@ -629,7 +629,7 @@ class DxfEditorPanel(QWidget):
 
         # Les cotes d'un plan (boîte Annotations)
         from src.core import cotation as _ct
-        self.cotes_btn = QPushButton("Cotes")
+        self.cotes_btn = BoutonMenu("Cotes")
         self.cotes_btn.setStyleSheet(_tb)
         self.cotes_btn.setToolTip(
             "Coter le dessin: linéaire, alignée, rayon, diamètre, angle "

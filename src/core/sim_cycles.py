@@ -110,6 +110,8 @@ _PROFONDEUR_MAX = 24
 #: simulation figée, la mémoire pleine, Annuler sans effet
 PASSES_MAX = 1_000_000
 ELEMENTS_MAX = 1_000_000
+#: … et de tours de boucle « for » dans tout le programme
+TOURS_MAX = 1_000_000
 #: remontée au-dessus du fond déjà percé, entre deux débourrages
 _REPRISE_PERCAGE = 0.2
 
@@ -129,10 +131,29 @@ _SAISIE_RE = re.compile(
 _DEFAUT_RE = re.compile(r'\bdefault\s*=\s*(' + _NOMBRE + r')')
 _AFFECTATION_RE = re.compile(
     r'^([A-Za-z_]\w*)\s*(?::\s*[A-Za-z_]\w*\s*)?=(?!=)\s*(.+)$')
+#: « for i from 0 to 5 * 360 step 1 » (manuel § 4.8.2.2)
+_BOUCLE_RE = re.compile(
+    r'^for\s+([A-Za-z_]\w*)\s+from\s+(.+?)\s+to\s+(.+?)'
+    r'(?:\s+step\s+(.+))?$')
+#: une cote CALCULÉE (« X=i*10 », « Y = 2 * pas + 5 »): deux termes au
+#: moins, une variable parmi eux
+_CALCUL_RE = re.compile(
+    r'(=\s*)([-+]?[\w.]+(?:\s*[-+*/]\s*[\w.]+)+)(?=\s|$|,|\))')
+_SAUTER_RE = re.compile(
+    r'\belementsToSkip\s*=\s*(\{[^}]*\}|"[^"]*"|\S+)')
 _VALEUR_SAISIE_RE = re.compile(
     r'^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*\.\s*NumberValue$')
 #: une valeur de paramètre qui est un nom seul (« depth=profondeur »)
 _VARIABLE_RE = re.compile(r'(=\s*)([A-Za-z_]\w*)(?![\w.:\[("])')
+#: les boucles jouées UNE fois quand leur nombre de tours n'est pas
+#: connu d'avance (« while result == DialogResult.Yes »: c'est
+#: l'opérateur qui décide)
+_BOUCLES = ('for', 'while', 'foreach')
+#: les commandes qui changent le parcours et que l'aperçu ignore
+_NON_SIMULEES = ('ScaleLcsAbs', 'Incremental')
+#: le repère local quand rien ne l'a déplacé
+_LCS_NEUTRE = {'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'gamma': 0.0,
+               'mx': 1.0, 'my': 1.0}
 #: les commandes qui remontent l'outil (dans un programme ou une séquence)
 _REMONTEES = ('MoveToParkPosition', 'MoveToSafetyPosition')
 #: en deçà de ce nombre de lignes, une séquence se lit en Python: préparer
@@ -293,6 +314,26 @@ def code_utile(code: str) -> str:
 _cle_lue = (None, 0, [])
 
 
+_DECLARATION_RE = re.compile(r'ToolDescription\s*:\s*([^\r\n]*)')
+_NOM_DECLARE_RE = re.compile(r'"Name"\s*:\s*"([^"]*)"')
+_ARTICLE_DECLARE_RE = re.compile(r'"ArticleNr"\s*:\s*"([^"]*)"')
+
+
+def outils_declares(code: str) -> Dict[str, str]:
+    """{nom: référence} des outils que l'en-tête du programme déclare
+    (« @ ToolDescription: "Name":"Thread Mill M6", …, "ArticleNr":
+    "0000000" @ »). Un programme écrit sur la machine appelle ses outils
+    par leur NOM (« Tool name= »), qui n'est pas celui de la
+    bibliothèque: seule cette déclaration dit de quel outil il s'agit."""
+    sortie = {}
+    for m in _DECLARATION_RE.finditer(code or ""):
+        nom = _NOM_DECLARE_RE.search(m.group(1))
+        article = _ARTICLE_DECLARE_RE.search(m.group(1))
+        if nom and article and nom.group(1) and article.group(1):
+            sortie.setdefault(nom.group(1), article.group(1).strip())
+    return sortie
+
+
 def cle_de_simulation(code: str) -> tuple:
     """Ce qui fait qu'un code donne le même parcours: son code utile et
     la date des programmes externes qu'il appelle."""
@@ -302,7 +343,11 @@ def cle_de_simulation(code: str) -> tuple:
         chemins = [chemin_local(m.group(2).replace('\\\\', '\\'))
                    for m in _USERMODULE_RE.finditer(
                        sans_sequences(code or "", 'usermodule'))]
-        _cle_lue = (code, hash(code_utile(code)), chemins)
+        # (l'en-tête compte par les outils qu'il déclare, quand le
+        # programme les appelle par leur nom)
+        declares = (tuple(sorted(outils_declares(code).items()))
+                    if code and 'Tool name=' in code else ())
+        _cle_lue = (code, hash((code_utile(code), declares)), chemins)
     dates = []
     for chemin in _cle_lue[2]:
         try:
@@ -469,6 +514,12 @@ class Simulation:
         self.brut = brut_du_code(code)
         self.diametres = dict(diametres or {})
         self.formes = dict(formes or {})
+        #: les outils que l'en-tête déclare ({nom: référence}), et ceux
+        #: que seul le catalogue connaît ({référence: Ø}, {…: forme}) —
+        #: à part: `diametres` sert de clé aux parcours gardés
+        self.declares = outils_declares(code)
+        self._diametres_trouves: Dict[str, float] = {}
+        self._formes_trouvees: Dict[str, Dict] = {}
         self.progression = progression
         self.max_sommets = max_sommets
         #: [(premier sommet, id de l'opération)]: à qui sont les sommets
@@ -503,6 +554,11 @@ class Simulation:
         self.variables: Dict[str, float] = {}
         self._saisies: Dict[str, list] = {}
         self._saisie = None
+        #: la correction en profondeur en cours (ZAxisOffset)
+        self.correction_z = 0.0
+        self._tours = 0
+        #: ce que la simulation ne montre pas tout à fait (dit une fois)
+        self.remarques: Dict[str, bool] = {}
         self._lignes_lues = 0
         self._lignes_total = max(1, sum(len(v) for v in
                                         self.programmes.values())
@@ -641,7 +697,10 @@ class Simulation:
         # if … else … endif: la branche « oui » seulement (une pile:
         # vrai = on joue)
         pile = []
-        for brute in lignes:
+        reprise = 0             # la ligne d'après une boucle déjà jouée
+        for rang, brute in enumerate(lignes):
+            if rang < reprise:
+                continue
             self._lignes_lues += 1
             if self.progression is not None \
                     and self._lignes_lues % 2000 == 0:
@@ -665,7 +724,55 @@ class Simulation:
             if brute.startswith(MARQUE_OP):
                 self._ouvrir_op(brute[len(MARQUE_OP):].strip())
                 continue
+            if mot == 'for':
+                fin = self._boucle(s, lignes, rang, profondeur)
+                if fin:
+                    reprise = fin
+                    continue
+            if mot in _BOUCLES:
+                self.remarques[f"boucle « {mot} »: un seul tour"] = True
             self._ligne(s, profondeur)
+
+    def _boucle(self, s, lignes, rang, profondeur) -> int:
+        """« for … endfor »: ses tours joués, rend le rang de la ligne
+        qui suit `endfor`. 0 quand on ne sait pas la dérouler (bornes
+        illisibles, `break`, pas de `endfor`): son contenu se joue alors
+        une fois, comme un programme sans boucle."""
+        m = _BOUCLE_RE.match(s)
+        if not m or profondeur >= _PROFONDEUR_MAX:
+            return 0
+        nom, debut, fin, pas = m.groups()
+        debut, fin = self._valeur(debut), self._valeur(fin)
+        pas = 1.0 if pas is None else self._valeur(pas)
+        if debut is None or fin is None or not pas \
+                or not all(map(math.isfinite, (debut, fin, pas))):
+            return 0
+        corps, ouvertes = [], 1
+        for i in range(rang + 1, len(lignes)):
+            ligne = _sans_commentaire(lignes[i]).strip()
+            mot = ligne.split(' ', 1)[0]
+            if mot == 'for':
+                ouvertes += 1
+            elif mot == 'endfor':
+                ouvertes -= 1
+                if not ouvertes:
+                    break
+            elif mot == 'break':
+                return 0
+            corps.append(lignes[i])
+        else:
+            return 0
+        # (manuel) la valeur du tour: début + rang × pas, sans cumul
+        # d'arrondis; la borne de fin est jouée
+        tours = max(0, math.floor((fin - debut) / pas + 1e-9) + 1)
+        for tour in range(tours):
+            self._tours += 1
+            if self._tours > TOURS_MAX:
+                self.tronque = True
+                raise _Arret()
+            self.variables[nom] = debut + tour * pas
+            self._lignes(corps, profondeur + 1)
+        return i + 1
 
     def _ouvrir_op(self, op_id: str) -> None:
         """Les sommets suivants sont ceux de cette opération (repère du
@@ -680,6 +787,41 @@ class Simulation:
         else:
             plages.append((n, op_id))
 
+    def _outil_reconnu(self, ref: str) -> str:
+        """La référence sous laquelle l'outil appelé est connu: telle
+        quelle, par la déclaration de l'en-tête (« Tool name= »), ou par
+        le catalogue. Sinon `ref`, et la remarque qui le dit: simulé à
+        un Ø supposé, une fraise de 14 passait pour une de 2."""
+        def connu(r):
+            return (r in self.diametres or r in self.formes
+                    or r in self._formes_trouvees)
+        if not ref or connu(ref):
+            return ref
+        article = self.declares.get(ref, ref)
+        if connu(article):
+            return article
+        cat = _catalogue()
+        e = cat.entree(article) if cat is not None else None
+        if e:
+            from types import SimpleNamespace
+            fiche = SimpleNamespace(name=ref, article_nr=article,
+                                    geometry={}, diameter=0.0)
+            if e.get('categorie') not in ('conique', 'chanfrein'):
+                try:
+                    fiche.diameter = float(e.get('D1') or 0)
+                except (TypeError, ValueError):
+                    pass
+            if fiche.diameter > 0:
+                self._diametres_trouves[article] = fiche.diameter
+            if fiche.diameter > 0 or e.get('categorie') in (
+                    'conique', 'chanfrein'):
+                self._formes_trouvees[article] = forme_outil(fiche, cat)
+                return article
+        if self.diametres or self.formes:
+            self.remarques[f"outil « {ref} » inconnu: "
+                           f"Ø {DIAMETRE_INCONNU:g} supposé"] = True
+        return ref
+
     def _module(self, chemin: str, profondeur: int) -> None:
         """Un programme externe appelé (usermodule): son Main, ses
         sous-programmes et ses séquences, dans l'état courant de la
@@ -692,8 +834,9 @@ class Simulation:
         if code is None:
             return
         progs, seqs = decouper(code)
-        avant = (self.programmes, self.sequences)
+        avant = (self.programmes, self.sequences, self.declares)
         self.programmes, self.sequences = progs, seqs
+        self.declares = outils_declares(code)
         self._lignes_total += sum(len(v) for v in progs.values()) + sum(
             len(v) for v in seqs.values())
         self.cycles['Appel externe'] += 1
@@ -705,7 +848,7 @@ class Simulation:
             elif seqs:
                 self._sequence(next(iter(seqs)))
         finally:
-            self.programmes, self.sequences = avant
+            self.programmes, self.sequences, self.declares = avant
 
     def _etat(self) -> Dict:
         """L'état de la machine (repère, position, outil): ce qu'un
@@ -713,6 +856,7 @@ class Simulation:
         return {'pos': self.pos, 'ox': self.ox, 'oy': self.oy,
                 'oz': self.oz, 'angle': self.angle,
                 'mx': self.mx, 'my': self.my,
+                'correction_z': self.correction_z,
                 'article': self.article, 'rayon': self.rayon,
                 'base_lcs': getattr(self, '_base_lcs', None),
                 'val_lcs': dict(getattr(self, '_val_lcs', None) or {})}
@@ -749,11 +893,19 @@ class Simulation:
         for cle_cycle, n in (res.get('cycles') or {}).items():
             self.cycles[cle_cycle] += n
         self.tronque = self.tronque or bool(res.get('tronque'))
+        self.remarques.update(dict.fromkeys(res.get('remarques') or (), True))
+        for cle_outil, d in (res.get('outils') or {}).items():
+            if cle_outil not in self.diametres:
+                self._diametres_trouves[cle_outil] = d
+        for cle_outil, forme in (res.get('formes') or {}).items():
+            if cle_outil not in self.formes:
+                self._formes_trouvees[cle_outil] = forme
         etat = res['etat_final']
         self.pos = etat['pos']
         self.ox, self.oy, self.oz = etat['ox'], etat['oy'], etat['oz']
         self.angle = etat['angle']
         self.mx, self.my = etat.get('mx', 1.0), etat.get('my', 1.0)
+        self.correction_z = etat.get('correction_z', 0.0)
         self.article, self.rayon = etat['article'], etat['rayon']
         self._base_lcs = etat['base_lcs']
         if etat['val_lcs']:
@@ -938,6 +1090,15 @@ class Simulation:
         valeur (« Drill depth=profondeur »: liée à un Paramètre opérateur,
         la cote se simulait à 0 — ni matière enlevée, ni temps)."""
         variables = self.variables
+
+        def calculee(m):
+            if not any(n in variables
+                       for n in _MOTS_SEULS_RE.findall(m.group(2))):
+                return m.group(0)
+            v = self._valeur(m.group(2))
+            return m.group(0) if v is None else m.group(1) + repr(v)
+        if '*' in s or '+' in s or '/' in s or '-' in s:
+            s = _CALCUL_RE.sub(calculee, s)
         return _VARIABLE_RE.sub(
             lambda m: (m.group(1) + repr(variables[m.group(2)])
                        if m.group(2) in variables else m.group(0)), s)
@@ -980,14 +1141,22 @@ class Simulation:
         if not m:
             return
         mot = m.group(1)
+        if mot in _NON_SIMULEES:
+            self.remarques[f"« {mot} » non simulé"] = True
+            return
         if mot.startswith('Pattern::'):
-            self._pattern(mot[9:], params_de(s[m.end():]), profondeur)
+            p = params_de(s[m.end():])
+            sauter = _SAUTER_RE.search(s)
+            p['_sauter'] = {int(n) for n in re.findall(
+                r'\d+', sauter.group(1))} if sauter else set()
+            self._pattern(mot[9:], p, profondeur)
             return
         if mot == 'Tool':
             p = params_de(s[m.end():])
-            self.article = str(p.get('type', '') or p.get('name', '')
-                               or '')
-            d = self.diametres.get(self.article)
+            self.article = self._outil_reconnu(
+                str(p.get('type', '') or p.get('name', '') or ''))
+            d = self.diametres.get(
+                self.article, self._diametres_trouves.get(self.article))
             try:
                 d = float(d)
             except (TypeError, ValueError):
@@ -1017,7 +1186,7 @@ class Simulation:
                 if 'Y' in p:
                     self.oy = dy
                 if 'Z' in p:
-                    self.oz = dz
+                    self.oz = dz + self.correction_z
             else:
                 ex, ey = self._deplacement(dx, dy)
                 self.ox += ex
@@ -1045,13 +1214,25 @@ class Simulation:
             return
         if mot == 'ResetWcs':
             # (manuel § 5.6.1.3) le repère pièce revient à l'origine
-            self.ox = self.oy = self.oz = 0.0
+            self.ox = self.oy = 0.0
+            self.oz = self.correction_z
             self.angle = 0.0
             self.mx = self.my = 1.0
             self._base_lcs = None
             return
+        if mot == 'ZAxisOffset':
+            # (manuel § 5.7.2.2) tout le parcours décalé en Z, vers le
+            # haut si la valeur est positive, jusqu'au prochain appel
+            nouvelle = _f(params_de(s[m.end():]), 'offset')
+            ecart = nouvelle - self.correction_z
+            self.correction_z = nouvelle
+            self.oz += ecart
+            base = getattr(self, '_base_lcs', None)
+            if base is not None:
+                self._base_lcs = (*base[:2], base[2] + ecart, *base[3:])
+            return
         if mot in ('ShiftLcsAbs', 'ShiftLcsInc', 'RotateLcsAbs',
-                   'RotateLcsInc', 'ResetLcs'):
+                   'RotateLcsInc', 'MirrorLcs', 'ResetLcs'):
             self._lcs(mot, params_de(s[m.end():]))
             return
         if mot in CYCLES:
@@ -1185,18 +1366,25 @@ class Simulation:
         PAR-DESSUS le repère pièce; les paramètres absents gardent leur
         valeur."""
         if getattr(self, '_base_lcs', None) is None:
-            self._base_lcs = (self.ox, self.oy, self.oz, self.angle)
-            self._val_lcs = {'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'gamma': 0.0}
+            self._base_lcs = (self.ox, self.oy, self.oz, self.angle,
+                              self.mx, self.my)
+            self._val_lcs = dict(_LCS_NEUTRE)
         v = self._val_lcs
         if mot == 'ResetLcs':
-            v.update({'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'gamma': 0.0})
+            v.update(_LCS_NEUTRE)
+        elif mot == 'MirrorLcs':
+            # (manuel § 5.6.2.1) comme MirrorWcs, sur le repère local
+            for cle, axe in (('mirrorX', 'mx'), ('mirrorY', 'my')):
+                if cle in p:
+                    vrai = p[cle] is True or str(p[cle]).lower() == 'true'
+                    v[axe] = -1.0 if vrai else 1.0
         elif mot == 'ShiftLcsAbs':
             for k in ('X', 'Y', 'Z'):
                 if k in p:
                     v[k] = _f(p, k)
         elif mot == 'ShiftLcsInc':
             a = math.radians(v['gamma'])
-            dx, dy = _f(p, 'X'), _f(p, 'Y')
+            dx, dy = v['mx'] * _f(p, 'X'), v['my'] * _f(p, 'Y')
             v['X'] += dx * math.cos(a) - dy * math.sin(a)
             v['Y'] += dx * math.sin(a) + dy * math.cos(a)
             v['Z'] += _f(p, 'Z')
@@ -1204,14 +1392,15 @@ class Simulation:
             if 'gamma' in p:
                 v['gamma'] = _f(p, 'gamma')
         elif mot == 'RotateLcsInc':
-            v['gamma'] += _f(p, 'gamma')
-        bx, by, bz, ba = self._base_lcs
+            v['gamma'] += _f(p, 'gamma') * v['mx'] * v['my']
+        bx, by, bz, ba, bmx, bmy = self._base_lcs
         a = math.radians(ba)
-        vx, vy = self.mx * v['X'], self.my * v['Y']
+        vx, vy = bmx * v['X'], bmy * v['Y']
         self.ox = bx + vx * math.cos(a) - vy * math.sin(a)
         self.oy = by + vx * math.sin(a) + vy * math.cos(a)
         self.oz = bz + v['Z']
-        self.angle = ba + v['gamma'] * self.mx * self.my
+        self.angle = ba + v['gamma'] * bmx * bmy
+        self.mx, self.my = bmx * v['mx'], bmy * v['my']
 
     def _pattern(self, genre, p, profondeur):
         cible = str(p.get('callProgram', '') or '')
@@ -1230,9 +1419,17 @@ class Simulation:
             if genre == 'RectanglePattern':
                 nx, ny = nombre('xCount'), nombre('yCount')
                 delta_x, delta_y = _f(p, 'deltaX'), _f(p, 'deltaY')
+                # (manuel § 5.8.5.2) fromCenter: l'origine au milieu du
+                # motif; elementsToSkip: les pièces à ne pas faire,
+                # comptées à partir de 1, rangée par rangée
+                x0 = y0 = 0.0
+                if str(p.get('fromCenter', '')).lower() == 'true':
+                    x0 = -(nx - 1) * delta_x / 2.0
+                    y0 = -(ny - 1) * delta_y / 2.0
                 for j in range(ny):
                     for i in range(nx):
-                        yield i * delta_x, j * delta_y
+                        if j * nx + i + 1 not in p['_sauter']:
+                            yield x0 + i * delta_x, y0 + j * delta_y
             elif genre == 'CircularPattern':
                 # manuel § 5.8.5.1: radius, elements, xCenterShift,
                 # yCenterShift, startAngle, endAngle, elementsToSkip
@@ -1243,12 +1440,8 @@ class Simulation:
                 cx, cy = _f(p, 'xCenterShift'), _f(p, 'yCenterShift')
                 plein = abs((a1 - a0) % 360.0) < 1e-9
                 pas = (a1 - a0) / (n if plein or n == 1 else n - 1)
-                sauter = set()
-                for mot in re.findall(r'\d+', str(p.get('elementsToSkip',
-                                                        '') or '')):
-                    sauter.add(int(mot))
                 for i in range(n):
-                    if i + 1 in sauter:
+                    if i + 1 in p['_sauter']:
                         continue
                     a = math.radians(a0 + pas * i)
                     yield cx + r * math.cos(a), cy + r * math.sin(a)
@@ -1784,10 +1977,13 @@ class Simulation:
             zc = P[2][coupe]
             if len(zc):
                 bornes_coupe = (float(zc.min()), float(zc.max()))
-        return {'x': xs, 'y': ys, 'z': zs, 'k': ks, 'outil': self.o,
+        # (la clé n'est là que s'il y a quelque chose à dire)
+        dits = {'remarques': list(self.remarques)} if self.remarques else {}
+        return {**dits, 'x': xs, 'y': ys, 'z': zs, 'k': ks, 'outil': self.o,
                 'avance': self.f,
                 'cycles': dict(self.cycles), 'tronque': self.tronque,
-                'outils': dict(self.diametres), 'formes': dict(self.formes),
+                'outils': {**self.diametres, **self._diametres_trouves},
+                'formes': {**self.formes, **self._formes_trouvees},
                 'brut': self.brut, 'plages_ops': self.plages_ops,
                 'longueur_coupe': longueur, 'bornes': bornes,
                 'bornes_coupe': bornes_coupe,
@@ -2119,4 +2315,6 @@ def resume(res: Dict) -> str:
                         else f"coupe {lg:.0f} mm")
     if res.get('tronque'):
         morceaux.append("aperçu tronqué")
+    if res.get('remarques'):
+        morceaux.append("⚠ " + ", ".join(res['remarques']))
     return " · ".join(morceaux)

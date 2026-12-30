@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from datetime import datetime
 from typing import Any, List, Optional, Tuple
 
@@ -46,6 +47,28 @@ def lire_json(chemin: str, defaut: Any = None) -> Any:
     return defaut if donnees is None else donnees
 
 
+#: les attentes (s) avant de retenter un fichier que Windows dit occupé
+ATTENTES = (0.02, 0.05, 0.1, 0.2, 0.4)
+
+
+def _patienter(action, *args):
+    """`action(*args)`, retentée tant que Windows répond « accès
+    refusé »: un antivirus ou l'indexeur tient le fichier une fraction de
+    seconde, et le réglage se disait impossible à enregistrer. Moins
+    d'une seconde en tout; l'erreur ressort si elle dure."""
+    for attente in ATTENTES:
+        try:
+            return action(*args)
+        except PermissionError:
+            time.sleep(attente)
+    return action(*args)
+
+
+def _lire_json(chemin: str) -> Any:
+    with open(chemin, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
 def ecrire_json_sur(chemin: str, donnees: Any, garder_bak: bool = False,
                     **options_json) -> None:
     """Écrit `donnees` en JSON sans jamais laisser un fichier à moitié
@@ -65,7 +88,7 @@ def ecrire_json_sur(chemin: str, donnees: Any, garder_bak: bool = False,
                 shutil.copy2(chemin, chemin + ".bak")
             except OSError:
                 pass
-        os.replace(tmp, chemin)
+        _patienter(os.replace, tmp, chemin)
     except BaseException:
         try:
             os.remove(tmp)
@@ -98,7 +121,7 @@ def ecrire_texte_sur(chemin: str, texte: str, garder_bak: bool = False,
                 shutil.copy2(chemin, chemin + ".bak")
             except OSError:
                 pass
-        os.replace(tmp, chemin)
+        _patienter(os.replace, tmp, chemin)
     except BaseException:
         try:
             os.remove(tmp)
@@ -120,7 +143,7 @@ def _remettre_bak(bak: str, chemin: str) -> bool:
                                    suffix=".tmp", dir=dossier)
         os.close(fd)
         shutil.copy2(bak, tmp)
-        os.replace(tmp, chemin)
+        _patienter(os.replace, tmp, chemin)
         return True
     except OSError:
         if tmp:
@@ -161,8 +184,7 @@ def lire_json_sur(chemin: str, reprendre_si_absent: bool = False
         _ALERTES.append(alerte)
         return donnees, alerte
     try:
-        with open(chemin, 'r', encoding='utf-8') as f:
-            return json.load(f), None
+        return _patienter(_lire_json, chemin), None
     except (OSError, ValueError) as err:
         raison = str(err)
     nom = os.path.basename(chemin)

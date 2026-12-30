@@ -1099,8 +1099,10 @@ def calculer(modele, placement, gamme: Sequence[Dict], marge: float = None,
             return calc['phases'][0]['resultat']
         return {'etapes': [], 'controle': {}}
     pre = preparer(modele, placement, marge, pas)
-    return calculer_carte(pre['H'], pre['grille'], pre['fond'], gamme,
-                          None, progression, prefixe)
+    res = calculer_carte(pre['H'], pre['grille'], pre['fond'], gamme,
+                         None, progression, prefixe)
+    _signaler_non_maillees(modele, res)
+    return res
 
 
 def _marge(gamme) -> float:
@@ -1232,6 +1234,15 @@ def operations(resultat: Dict, nom_piece: str = "pièce") -> List[Dict]:
     return ops
 
 
+def _signaler_non_maillees(modele, resultat: Dict) -> None:
+    """Les faces du STEP qui n'ont pas pu être maillées manquent à la
+    carte: l'outil peut les traverser et « aucune entaille » n'en dit
+    rien. Leur nombre va dans le contrôle, que `resume` affiche."""
+    n = sum((getattr(modele, 'non_maillees', None) or {}).values())
+    if n:
+        resultat['controle']['non_maillees'] = int(n)
+
+
 def resume(resultat: Dict) -> str:
     c = resultat.get('controle') or {}
     morceaux = []
@@ -1253,6 +1264,10 @@ def resume(resultat: Dict) -> str:
         if part >= 0.005:
             txt += (f" ({part * 100:.0f} % de la surface à plus d'1 mm: "
                     "une fraise plus fine ou plus longue y entrerait)")
+        if c.get('non_maillees'):
+            txt += (f" — ⚠ {c['non_maillees']} face(s) de la pièce non "
+                    "maillée(s): absentes du calcul ET du contrôle, "
+                    "vérifiez-les")
     return txt
 
 
@@ -1827,6 +1842,7 @@ def _calculer_phases_sans_brut(modele, placement, gammes, phases, pas,
                                 pre['fond'])
         res = calculer_carte(pre['H'], pre['grille'], pre['fond'], gamme,
                              S0, sous, prefixe=_prefixe(prefixes, k))
+        _signaler_non_maillees(modele, res)
         res.update({'grille': pre['grille'], 'H': pre['H'],
                     'fond': pre['fond'], 'decalage': pre['decalage']})
         if cle == 'Z+':
@@ -1932,6 +1948,7 @@ def calculer_phases(modele, placement, gammes: Dict[str, List[Dict]],
                              prefixe=_prefixe(prefixes, rang),
                              obstacles=obst, H_piece=pre.get('H_piece'),
                              vide=vide)
+        _signaler_non_maillees(modele, res)
         res.update({'grille': g, 'H': H, 'fond': fond,
                     'decalage': pre['decalage'], 'obstacles': obst,
                     'boite': pre['boite'], 'piece': pre['piece']})

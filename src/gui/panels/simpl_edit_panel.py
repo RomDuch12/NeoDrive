@@ -340,6 +340,7 @@ class SimplEditPanel(QWidget):
         self._filter_edit.textChanged.connect(self._on_filter)
         bar.addWidget(self._filter_edit)
         reload_btn = QPushButton("⟳")
+        reload_btn.setProperty("etroit", True)
         reload_btn.setFixedWidth(28)
         reload_btn.setToolTip("Relire le dossier")
         reload_btn.clicked.connect(self._on_rescan)

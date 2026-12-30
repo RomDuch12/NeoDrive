@@ -54,7 +54,7 @@ _passes_memo = MemoTexte(_passes_brutes, copier=list)
 _bornes_memo = MemoTexte(_bornes_brutes, copier=None)    # un tuple
 from src.core.tool_library import ToolLibrary
 from src.gui.theme import COLORS
-from src.gui.widgets import SpinCote, formater_cote
+from src.gui.widgets import BoutonMenu, SpinCote, formater_cote
 from src.core.default_params import DefaultParamsConfig
 from src.operations.registry import OperationRegistry
 from src.operations.base_operation import ParameterDef, ParameterType
@@ -185,6 +185,14 @@ class CalcIntLineEdit(CalcLineEdit):
 
     def setValue(self, val):
         super().setValue(float(int(val)))
+
+
+def _borner_libelle(label: QLabel, largeur: int = 110) -> None:
+    """Le libellé d'un champ: `largeur` au plus, le reste à la ligne —
+    « Surépaisseur d'ébauche » se lisait « Surépaisseur d'éba »."""
+    label.setMaximumWidth(largeur)
+    if label.sizeHint().width() > largeur:
+        label.setWordWrap(True)
 
 
 class NoScrollComboBox(QComboBox):
@@ -2294,10 +2302,13 @@ class _FavStarDelegate(QStyledItemDelegate):
         """Une ligne ne demande jamais plus large que la colonne: sa
         largeur vient de la vue, son texte s'élide devant les boutons.
         (Le sizeHint naturel — la largeur du texte — faisait défiler
-        la liste et emportait les boutons hors de vue.)"""
+        la liste et emportait les boutons hors de vue.)
+        Sa hauteur vient de la densité d'affichage, pas de Qt."""
         from PySide6.QtCore import QSize
+        from src.gui.theme import hauteur_ligne_operation
         base = super().sizeHint(option, index)
-        return QSize(min(base.width(), 80), base.height())
+        return QSize(min(base.width(), 80),
+                     hauteur_ligne_operation(option.fontMetrics.height()))
 
     def paint(self, painter, option, index):
         zones = self.zones(index.data)
@@ -3371,15 +3382,21 @@ class ParameterFormWidget(QScrollArea):
         self._bouton_courbes.setVisible(
             visible and op.operation_type != "texte_grave")
         self.setViewportMargins(
-            0, self._HAUTEUR_BARRE_CALCUL if visible else 0, 0, 0)
+            0, self._hauteur_barre_calcul() if visible else 0, 0, 0)
         if visible:
             self._placer_barre_calcul()
             self._maj_barre_calcul()
 
+    def _hauteur_barre_calcul(self) -> int:
+        """Ce que ses boutons demandent, selon la densité et la police:
+        une hauteur écrite d'avance les rognait."""
+        return max(self._HAUTEUR_BARRE_CALCUL,
+                   self._barre_calcul.sizeHint().height())
+
     def _placer_barre_calcul(self) -> None:
         try:
             self._barre_calcul.setGeometry(
-                0, 0, self.width(), self._HAUTEUR_BARRE_CALCUL)
+                0, 0, self.width(), self._hauteur_barre_calcul())
             self._barre_calcul.raise_()
         except RuntimeError:
             pass
@@ -3991,6 +4008,7 @@ class ParameterFormWidget(QScrollArea):
         # Étoile favoris (☆/★) à droite du label de l'opération
         star = QPushButton()
         star.setFlat(True)
+        star.setProperty("petit", True)
         star.setFixedSize(24, 24)
         star.setCursor(Qt.CursorShape.PointingHandCursor)
         star.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -4106,7 +4124,7 @@ class ParameterFormWidget(QScrollArea):
                     dw = self._create_param_widget(dpdef, op.params)
                     self._widgets[dpdef.key] = dw
                     dl = QLabel(dpdef.label)
-                    dl.setMaximumWidth(110)
+                    _borner_libelle(dl)
                     dg.addWidget(dl, 0, di * 2)
                     dg.addWidget(dw, 0, di * 2 + 1)
                 depth_box.setLayout(dg)
@@ -4217,7 +4235,7 @@ class ParameterFormWidget(QScrollArea):
                 if pdef.unit and pdef.unit != "mm":
                     label_text += f" ({pdef.unit})"
                 label = QLabel(label_text)
-                label.setMaximumWidth(110)
+                _borner_libelle(label)
                 if pdef.tooltip:
                     label.setToolTip(pdef.tooltip)
                     widget.setToolTip(pdef.tooltip)
@@ -6229,7 +6247,7 @@ class ParameterFormWidget(QScrollArea):
         v.addWidget(table)
 
         ligne = QHBoxLayout()
-        ajouter = QPushButton(" Poste")
+        ajouter = BoutonMenu(" Poste")
         ajouter.setIcon(get_button_icon("add", 14))
         ajouter.setMaximumHeight(24)
         ajouter.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -8721,6 +8739,7 @@ class OperationsPanel(QWidget):
             "Dossier « Programmes outils » à côté de NeoDrive — "
             "déposez-y un nouveau programme (.py ou .exe) pour "
             "qu'il apparaisse ici.")
+        self.tools_btn.setProperty("petit", True)
         self.tools_btn.setFixedSize(34, 28)
         self.tools_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.tools_btn.setStyleSheet(
@@ -8733,6 +8752,7 @@ class OperationsPanel(QWidget):
         # colonne (la liste reste seule ici); re-cliquer le remet dessous
         self.formulaire_btn = QPushButton("⇵")
         self.formulaire_btn.setCheckable(True)
+        self.formulaire_btn.setProperty("petit", True)
         self.formulaire_btn.setFixedSize(30, 28)
         self.formulaire_btn.setToolTip(
             "Formulaire à part: il passe dans son propre onglet « Formulaire »"

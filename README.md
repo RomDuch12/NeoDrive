@@ -30,6 +30,9 @@ posées à côté de l'exe.
   contrôle de structure, éditeur avec la syntaxe des commandes.
 - **Outils** : bibliothèque (`data/tools.json`), fiches et dessins
   d'outils, avances proposées par un modèle.
+- **Affichage** (Paramètres → Apparence) : thèmes, trois densités
+  (Compacte, Normale, Aérée), taille de police, et une échelle de 80 à
+  150 % qui agrandit tout ensemble au démarrage suivant.
 - **Catalogue DATRON** : pas fourni. L'onglet Catalogue le constitue sur
   le poste, à la demande, depuis les fiches publiques du webshop DATRON
   (en fond, reprise après une interruption) ; il reste sur le poste.

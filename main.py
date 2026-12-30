@@ -1011,6 +1011,10 @@ def main():
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QIcon
 
+    # l'échelle de l'interface (Paramètres → Apparence): Qt ne la lit
+    # qu'à la création de l'application
+    from src.gui.theme import poser_echelle
+    poser_echelle()
     app = QApplication(sys.argv)
     app.setApplicationName("NeoDrive")
     app.setOrganizationName("NeoDrive")
