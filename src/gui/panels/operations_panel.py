@@ -2510,6 +2510,14 @@ class OperationListWidget(QListWidget):
         self._dragged_ops: list = []
         self.currentRowChanged.connect(self._emit_selected)
 
+    def clear(self):
+        """Vide la liste, une référence gardée sur chaque ligne le temps
+        de le faire: sans elle, l'application tombait par moments ici
+        (accès mémoire, PySide6 6.11) pendant une suite d'annulations."""
+        lignes = [self.item(r) for r in range(self.count())]
+        super().clear()
+        del lignes
+
     # ── Lignes ↔ opérations ──
 
     def op_index_at(self, row: int) -> int:
@@ -9312,8 +9320,9 @@ class OperationsPanel(QWidget):
                 self, "Ensemble", "Nom de l'ensemble:", text=current)
             if not ok or not name.strip():
                 return
-            for _i, op in members:
-                op.group_name = name.strip()
+            with self._geste_d_ensemble("Renommer l'ensemble"):
+                for _i, op in members:
+                    op.group_name = name.strip()
         elif action == 'duplicate':
             self._dupliquer_plusieurs([i for i, _op in members])
             return
@@ -9323,18 +9332,28 @@ class OperationsPanel(QWidget):
         elif action == 'dissolve':
             from src.operations.gamme_gravure import GammeGravure
             tete = GammeGravure.tete_de(group_id, self.program.operations)
-            for _i, op in members:
-                op.group_id = ""
-                op.group_name = ""
-            self._collapsed_groups.discard(group_id)
-            if tete is not None:
-                # les postes restent, en parcours libres; la tête
-                # n'a plus rien à tenir
-                self._retirer_operation(
-                    self.program.operations.index(tete))
+            if self._undo_stack is not None:
+                self._undo_stack.beginMacro("Dissoudre l'ensemble")
+            try:
+                with self._geste_d_ensemble("Dissoudre l'ensemble"):
+                    for _i, op in members:
+                        op.group_id = ""
+                        op.group_name = ""
+                self._collapsed_groups.discard(group_id)
+                if tete is not None:
+                    # les postes restent, en parcours libres; la tête
+                    # n'a plus rien à tenir
+                    self._retirer_operation(
+                        self.program.operations.index(tete))
+            finally:
+                if self._undo_stack is not None:
+                    self._undo_stack.endMacro()
         elif action in ('enable', 'disable'):
-            for _i, op in members:
-                op.enabled = (action == 'enable')
+            with self._geste_d_ensemble(
+                    "Activer l'ensemble" if action == 'enable'
+                    else "Désactiver l'ensemble"):
+                for _i, op in members:
+                    op.enabled = (action == 'enable')
         self.program._mark_modified()
         self._refresh_list()
         self.code_needs_update.emit()
@@ -9801,6 +9820,41 @@ class OperationsPanel(QWidget):
         d['group_name'] = getattr(op, 'group_name', '')
         d['group_libre'] = bool(getattr(op, 'group_libre', False))
         return d
+
+    @contextmanager
+    def _geste_d_ensemble(self, titre: str):
+        """Un geste qui change l'appartenance aux ensembles, l'outil
+        qu'ils imposent ou l'ordre, fait DIRECTEMENT sur le modèle: une
+        seule annulation le reprend en entier (l'outil d'une opération
+        glissée dans un ensemble restait celui de l'ensemble)."""
+        if self._undo_stack is None:
+            yield
+            return
+        avant = {op.id: self._snapshot_avec_ensemble(op)
+                 for op in self.program.operations}
+        ordre = [op.id for op in self.program.operations]
+        yield
+        from src.core.undo_commands import (ModifyOperationCommand,
+                                            ReorderOperationsCommand)
+        commandes = []
+        for index, op in enumerate(self.program.operations):
+            apres = self._snapshot_avec_ensemble(op)
+            if op.id in avant and avant[op.id] != apres:
+                commandes.append(ModifyOperationCommand(
+                    self.program, index, avant[op.id], apres,
+                    skip_first_redo=True))
+        nouvel_ordre = [op.id for op in self.program.operations]
+        if nouvel_ordre != ordre:
+            commandes.append(ReorderOperationsCommand(
+                self.program, ordre, nouvel_ordre, skip_first_redo=True))
+        if not commandes:
+            return
+        self._undo_stack.beginMacro(titre)
+        try:
+            for commande in commandes:
+                self._undo_stack.push(commande)
+        finally:
+            self._undo_stack.endMacro()
 
     @staticmethod
     def _regrouper_selection(op, nouvelles, valeurs) -> None:
@@ -10362,18 +10416,20 @@ class OperationsPanel(QWidget):
         if not ok or not name.strip():
             return
         gid = str(_uuid.uuid4())[:8]
-        for op in ops:
-            op.group_id = gid
-            op.group_name = name.strip()
-        # Outil et specs communs: ceux de la première instance
-        self._apply_group_tool(ops[0], ops)
-        # Rassembler: ordre = celui de la sélection, à la place de la 1re
-        ids = [op.id for op in ops]
-        order = [o.id for o in self.program.operations
-                 if o.id not in ids]
-        anchor = min(rows)
-        order[anchor:anchor] = ids
-        self.program.reorder_operations(order)
+        with self._geste_d_ensemble(f"Grouper {len(ops)} opérations"):
+            for op in ops:
+                op.group_id = gid
+                op.group_name = name.strip()
+            # Outil et specs communs: ceux de la première instance
+            self._apply_group_tool(ops[0], ops)
+            # Rassembler: ordre = celui de la sélection, à la place de
+            # la 1re
+            ids = [op.id for op in ops]
+            order = [o.id for o in self.program.operations
+                     if o.id not in ids]
+            anchor = min(rows)
+            order[anchor:anchor] = ids
+            self.program.reorder_operations(order)
         self._refresh_list()
         # L'ensemble qu'on vient de créer reste sélectionné: les
         # actions qui suivent (le désactiver, le masquer) portent
@@ -11300,9 +11356,24 @@ class OperationsPanel(QWidget):
         op = self.program.get_operation(self._current_index)
         if op is None:
             return
+        if self._undo_stack is not None:
+            self._undo_stack.beginMacro(f"Ajouter une instance: {op.name}")
+        try:
+            new_index = self._poser_instance(op, str(_uuid.uuid4())[:8])
+        finally:
+            if self._undo_stack is not None:
+                self._undo_stack.endMacro()
+        self._refresh_list()
+        self.op_list.select_op(new_index)
+        self.code_needs_update.emit()
+
+    def _poser_instance(self, op, nouvel_id: str) -> int:
+        """La copie de `op`, à la suite de son ensemble (créé au besoin);
+        rend son index."""
         if not getattr(op, 'group_id', ''):
-            op.group_id = str(_uuid.uuid4())[:8]
-            op.group_name = op.name
+            with self._geste_d_ensemble("Créer l'ensemble"):
+                op.group_id = nouvel_id
+                op.group_name = op.name
         clone = op.clone()
         clone.name = self._unique_copy_name(op.name)
         clone.group_id = op.group_id
@@ -11316,9 +11387,7 @@ class OperationsPanel(QWidget):
                 self.program, clone, new_index))
         else:
             self.program.add_operation(clone, new_index)
-        self._refresh_list()
-        self.op_list.select_op(new_index)
-        self.code_needs_update.emit()
+        return new_index
 
     @staticmethod
     def _oeil_de(op):
@@ -12018,6 +12087,11 @@ class OperationsPanel(QWidget):
     def _on_order_changed(self):
         """Synchronise le réordonnancement drag-drop vers le modèle
         (undo-able) et met à jour l'appartenance aux ensembles."""
+        with self._geste_d_ensemble("Déplacer"):
+            self._appliquer_ordre_visible()
+        self.code_needs_update.emit()
+
+    def _appliquer_ordre_visible(self):
         old_ops = self.program.operations
         # Lignes visibles → index d'opération; un ensemble replié
         # garde ses membres masqués, ils suivent leur titre
@@ -12041,21 +12115,13 @@ class OperationsPanel(QWidget):
             new_order.append(idx)
 
         if len(new_order) == len(old_ops):
-            old_ids = [op.id for op in old_ops]
             new_ids = [old_ops[i].id for i in new_order
                        if i < len(old_ops)]
             new_ids = self._contiguous_groups(new_ids, old_ops)
             # reorder_operations émet changed → _refresh_list
             self.program.reorder_operations(new_ids)
-            if self._undo_stack is not None and old_ids != new_ids:
-                from src.core.undo_commands import \
-                    ReorderOperationsCommand
-                self._undo_stack.push(ReorderOperationsCommand(
-                    self.program, old_ids, new_ids,
-                    skip_first_redo=True))
         else:
             self._refresh_list()
-        self.code_needs_update.emit()
 
     #: paramètres qui suivent l'outil (specs partagées d'un ensemble)
     _TOOL_SPEC_KEYS = ('rpm_override', 'feed_override_finishing',

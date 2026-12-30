@@ -12,6 +12,7 @@ Corrections:
 
 import math
 import re
+from contextlib import contextmanager
 from PySide6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsItem,
     QGraphicsEllipseItem, QGraphicsPolygonItem, QGraphicsLineItem,
@@ -3962,6 +3963,12 @@ class DxfCanvas(QGraphicsView):
                 continue
             if copie is None:
                 continue
+            # surlignée, l'originale prête son vrai pinceau; tournée,
+            # retournée ou étirée, la copie l'est aussi
+            vrai = self._original_pens.get(id(item))
+            if vrai is not None:
+                copie.setPen(_QPen(vrai))
+            copie.setTransform(item.transform())
             copie.setPos(item.pos().x() + pas, item.pos().y() + pas)
             copie.setFlag(
                 QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
@@ -3969,14 +3976,22 @@ class DxfCanvas(QGraphicsView):
                 QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
             self._register_item(
                 copie, self._item_layer.get(id(item), 'drawn'))
+            # un perçage copié reste un perçage
+            marque = self._item_metadata.get(id(item))
+            if marque is not None and marque.get('radius'):
+                centre, marqueurs = self._register_drawn_center(
+                    marque['x'] + pas, -marque['y'] + pas,
+                    marque['radius'], marque.get('entity_type', 'CIRCLE'),
+                    emettre=False)
+                self._item_metadata[id(copie)] = centre
+                self.attacher(copie, *marqueurs)
             copies.append(copie)
+        copies = [c for c in copies if c is not None]
         if copies:
-            self._scene.clearSelection()
-            self._selected_items = []
+            self.clear_selection()
+            self._poser_lot(copies, "Dupliquer")
             for copie in copies:
-                if copie is not None:
-                    copie.setSelected(True)
-            self._extend_scene_rect()
+                copie.setSelected(True)
         return len(copies)
 
     def emprise_de(self, items) -> Optional[QRectF]:
@@ -4022,7 +4037,11 @@ class DxfCanvas(QGraphicsView):
         if centre is None:
             return (0.0, 0.0)
         dx, dy = -centre[0], -centre[1]
-        self.deplacer_items(list(self._dxf_items), dx, -dy)
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            return (0.0, 0.0)
+        items = list(self._dxf_items)
+        with self.geste_de_place(items, "Centrer le dessin"):
+            self.deplacer_items(items, dx, -dy)
         try:
             self._scene.update()
         except RuntimeError:
@@ -4077,37 +4096,11 @@ class DxfCanvas(QGraphicsView):
         emprise = self.emprise_de(items)
         if emprise is None:
             return 0
-        centre = emprise.center()
         fx = -1.0 if axe in ('vertical', 'les deux') else 1.0
         fy = -1.0 if axe in ('horizontal', 'les deux') else 1.0
-        n = 0
-        for item in items:
-            try:
-                local = item.mapFromScene(centre)
-                matrice = QTransform()
-                matrice.translate(local.x(), local.y())
-                matrice.scale(fx, fy)
-                matrice.translate(-local.x(), -local.y())
-                item.setTransform(matrice, True)
-            except RuntimeError:
-                continue
-            n += 1
-            # le centre détecté de l'entité suit (en machine, Y
-            # vers le haut)
-            marque = self._item_metadata.get(id(item))
-            if marque is not None:
-                if fx < 0:
-                    marque['x'] = 2.0 * centre.x() - marque['x']
-                if fy < 0:
-                    marque['y'] = 2.0 * (-centre.y()) - marque['y']
-        if n:
-            try:
-                self._scene.update()
-            except RuntimeError:
-                pass
-            if self._detected_circles:
-                self.circles_detected.emit(self._detected_circles)
-        return n
+        with self.geste_de_place(items, f"Miroir {len(items)} entité(s)"):
+            return self._transformer_items(items, emprise.center(),
+                                           fx=fx, fy=fy)
 
     def tourner_items(self, items, angle: float, centre=None) -> int:
         """Tourne des entités de `angle` degrés (sens trigonométrique,
@@ -4124,35 +4117,127 @@ class DxfCanvas(QGraphicsView):
             if emprise is None:
                 return 0
             centre = emprise.center()
-        a = math.radians(float(angle))
-        cx, cy = centre.x(), -centre.y()
+        with self.geste_de_place(items, f"Tourner {len(items)} entité(s)"):
+            return self._transformer_items(items, centre,
+                                           angle=float(angle))
+
+    def etirer_items(self, items, fx: float, fy: float, centre) -> int:
+        """Étire des entités de `fx`, `fy` autour de `centre` (un point
+        de la scène). Leurs centres détectés suivent, diamètre compris:
+        « DXF to Op » perçait à l'ancienne place, à l'ancien diamètre."""
+        items = list(items or [])
+        with self.geste_de_place(items,
+                                 f"Redimensionner {len(items)} entité(s)"):
+            return self._transformer_items(items, centre, fx=float(fx),
+                                           fy=float(fy))
+
+    def _transformer_items(self, items, centre, fx: float = 1.0,
+                           fy: float = 1.0, angle: float = 0.0) -> int:
+        """Étire puis tourne (degrés, sens trigonométrique) des entités
+        autour d'un point de la scène, avec leurs centres détectés et
+        ce qui leur est attaché. Rend leur nombre."""
+        a = math.radians(angle)
+        cx, cy = centre.x(), -centre.y()     # machine: Y vers le haut
+        # dans le repère de la SCÈNE: dans celui de l'entité, le miroir
+        # d'un tracé déjà tourné de 90° échangeait haut et bas
+        geste = QTransform()
+        geste.translate(centre.x(), centre.y())
+        # (Y vers le bas: le sens trigonométrique est un angle négatif)
+        geste.rotate(-angle)
+        geste.scale(fx, fy)
+        geste.translate(-centre.x(), -centre.y())
         n = 0
         for item in items:
             try:
-                local = item.mapFromScene(centre)
-                matrice = QTransform()
-                matrice.translate(local.x(), local.y())
-                # la scène a Y vers le bas: le sens trigonométrique y
-                # est un angle négatif
-                matrice.rotate(-float(angle))
-                matrice.translate(-local.x(), -local.y())
-                item.setTransform(matrice, True)
+                propre, scene = item.transform(), item.sceneTransform()
+                suite = propre.inverted()[0] * scene
+                item.setTransform(scene * geste * suite.inverted()[0])
             except RuntimeError:
                 continue
             n += 1
             marque = self._item_metadata.get(id(item))
-            if marque is not None and 'x' in marque and 'y' in marque:
-                x, y = marque['x'] - cx, marque['y'] - cy
-                marque['x'] = cx + x * math.cos(a) - y * math.sin(a)
-                marque['y'] = cy + x * math.sin(a) + y * math.cos(a)
+            if marque is None or 'x' not in marque or 'y' not in marque:
+                continue
+            x, y = (marque['x'] - cx) * fx, (marque['y'] - cy) * fy
+            nx_ = cx + x * math.cos(a) - y * math.sin(a)
+            ny_ = cy + x * math.sin(a) + y * math.cos(a)
+            dx, dy = nx_ - marque['x'], ny_ - marque['y']
+            marque['x'], marque['y'] = nx_, ny_
+            ax, ay = abs(fx), abs(fy)
+            if marque.get('radius') and (ax, ay) != (1.0, 1.0):
+                marque['radius'] *= math.sqrt(ax * ay)
+                if abs(ax - ay) > 1e-9 and marque.get('circularity'):
+                    marque['circularity'] *= min(ax, ay) / max(ax, ay)
+            # la marque du centre reste sur le centre
+            for compagnon in self._attaches.get(id(item), []):
+                try:
+                    compagnon.moveBy(dx, -dy)
+                except RuntimeError:
+                    continue
         if n:
-            try:
-                self._scene.update()
-            except RuntimeError:
-                pass
-            if self._detected_circles:
-                self.circles_detected.emit(self._detected_circles)
+            self._place_changee()
         return n
+
+    def _place_changee(self) -> None:
+        """Après un déplacement, une rotation…: la vue et les centres."""
+        self._extend_scene_rect()
+        if self._poignees:
+            self._maj_poignees()
+        self._scene.update()
+        if self._detected_circles:
+            self.circles_detected.emit(self._detected_circles)
+
+    def _places_de(self, items) -> list:
+        """[(item, position, transformation, centre détecté)] des
+        entités et de ce qui leur est attaché."""
+        etats, vus = [], set()
+        for item in items:
+            for it in (item, *self._attaches.get(id(item), [])):
+                if id(it) in vus:
+                    continue
+                vus.add(id(it))
+                try:
+                    etats.append((it, it.pos(), it.transform(),
+                                  dict(self._item_metadata.get(id(it))
+                                       or {})))
+                except RuntimeError:
+                    continue
+        return etats
+
+    def _poser_places(self, etats) -> None:
+        """Remet des entités comme `_places_de` les a notées."""
+        for it, pos, transformation, centre in etats:
+            try:
+                it.setPos(pos)
+                it.setTransform(transformation)
+            except RuntimeError:
+                continue
+            marque = self._item_metadata.get(id(it))
+            if marque is not None and centre:
+                marque.update(centre)
+        self._place_changee()
+
+    #: vrai dans un `geste_de_place`: ceux qu'il contient n'ajoutent rien
+    _geste_en_cours = False
+
+    @contextmanager
+    def geste_de_place(self, items, texte: str):
+        """Ce qui déplace, tourne ou étire ces entités dans ce bloc est
+        UN geste annulable (Ctrl+Z sur le dessin)."""
+        if self._geste_en_cours:
+            yield
+            return
+        items = list(items)
+        avant = self._places_de(items)
+        self._geste_en_cours = True
+        try:
+            yield
+        finally:
+            self._geste_en_cours = False
+        apres = self._places_de(items)
+        if apres != avant:
+            from src.gui.dxf.canvas_undo import PlaceCommande
+            self._pile_undo.push(PlaceCommande(self, avant, apres, texte))
 
     def deplacer_selection(self, dx: float, dy: float) -> int:
         """Déplace la sélection. Retourne le nombre d'items déplacés.
@@ -4929,17 +5014,21 @@ class DxfCanvas(QGraphicsView):
         return n
 
     def selectionner_tout(self) -> int:
-        """Sélectionne toutes les entités du dessin (calques dxf,
-        drawn, smb). Rend le nombre sélectionné."""
+        """Sélectionne toutes les entités VISIBLES du dessin (calques
+        dxf, drawn, smb). Rend le nombre sélectionné.
+
+        Une entité importée n'a pas le drapeau de sélection de Qt:
+        `setSelected` n'y faisait rien, et Ctrl+A ne prenait que ce
+        qu'on avait dessiné."""
+        self.clear_selection()
         self._scene.clearSelection()
-        self._selected_items = []
         n = 0
         for item in list(self._dxf_items):
             try:
-                item.setSelected(True)
+                if item.isVisible():
+                    n += bool(self._surligner(item))
             except RuntimeError:
                 continue
-            n += 1
         self.selection_changed.emit(len(self.selection_courante()))
         return n
 
@@ -5135,6 +5224,10 @@ class DxfCanvas(QGraphicsView):
             if center is not None and center in self._detected_circles:
                 self._detected_circles.remove(center)
                 removed_center = True
+            else:
+                # déjà parti avec un autre arc du même cercle: ce n'est
+                # pas à cette suppression de le rendre
+                center = None
             layer = self._item_layer.pop(iid, 'dxf')
             attaches = self._attaches.pop(iid, [])
             lot.append((item, pen, was_in_dxf, center, layer,

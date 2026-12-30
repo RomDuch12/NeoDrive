@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QFrame, QCheckBox, QSizePolicy
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QTransform
 
 from src.gui.dxf.dxf_canvas import DxfCanvas
 from src.gui.widgets import BoutonMenu, SpinCote, etiquette_unite
@@ -2782,32 +2781,25 @@ class DxfEditorPanel(QWidget):
             return
         fx, fy = dialogue.facteurs()
         centre = boite_englobante.center()
-        for item in items:
-            # X et Y à des facteurs DIFFÉRENTS: `setScale` n'en tient
-            # qu'un — la moyenne des deux ratait la cote demandée.
-            # Une matrice, elle, sait étirer dans un seul sens.
-            local = item.mapFromScene(centre)
-            matrice = QTransform()
-            matrice.translate(local.x(), local.y())
-            matrice.scale(fx, fy)
-            matrice.translate(-local.x(), -local.y())
-            item.setTransform(matrice, True)
         angle = dialogue.rotation()
-        if abs(angle) > 1e-9:
-            # l'ensemble tourne sur lui-même: autour du centre de
-            # l'emprise de la sélection
-            self.canvas.tourner_items(items, angle, centre)
-        vise = dialogue.centre_vise()
-        if vise is not None:
-            apres = None
-            for item in items:
-                r = item.mapToScene(item.boundingRect()).boundingRect()
-                apres = r if apres is None else apres.united(r)
-            dx = vise[0] - apres.center().x()
-            dy = (-vise[1]) - apres.center().y()
-            # Par le canvas: ce qui appartient aux entités (centre
-            # marqué, annotation) doit suivre le déplacement
-            self.canvas.deplacer_items(items, dx, dy)
+        with self.canvas.geste_de_place(
+                items, f"Redimensionner {len(items)} entité(s)"):
+            self.canvas.etirer_items(items, fx, fy, centre)
+            if abs(angle) > 1e-9:
+                # l'ensemble tourne sur lui-même: autour du centre de
+                # l'emprise de la sélection
+                self.canvas.tourner_items(items, angle, centre)
+            vise = dialogue.centre_vise()
+            if vise is not None:
+                apres = None
+                for item in items:
+                    r = item.mapToScene(item.boundingRect()).boundingRect()
+                    apres = r if apres is None else apres.united(r)
+                dx = vise[0] - apres.center().x()
+                dy = (-vise[1]) - apres.center().y()
+                # Par le canvas: ce qui appartient aux entités (centre
+                # marqué, annotation) doit suivre le déplacement
+                self.canvas.deplacer_items(items, dx, dy)
         mesure = (f"×{fx:.3f}" if abs(fx - fy) < 1e-9
                   else f"×{fx:.3f} en X, ×{fy:.3f} en Y")
         if abs(angle) > 1e-9:

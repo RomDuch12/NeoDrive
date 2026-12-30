@@ -62,6 +62,23 @@ class DeplacerCommande(_CommandeCanvas):
         self._canvas._decaler_items_scene(self._items, self._dx, self._dy)
 
 
+class PlaceCommande(_CommandeCanvas):
+    """Des entités tournées, retournées, étirées ou centrées: undo les
+    remet comme avant, leurs centres détectés compris."""
+
+    def __init__(self, canvas, avant, apres, texte: str):
+        super().__init__(texte)
+        self._canvas = canvas
+        self._avant = avant
+        self._apres = apres
+
+    def undo(self):
+        self._canvas._poser_places(self._avant)
+
+    def _refaire(self):
+        self._canvas._poser_places(self._apres)
+
+
 class AjouterCommande(_CommandeCanvas):
     """Ajout d'entités (coller): undo les retire, redo les remet."""
 
