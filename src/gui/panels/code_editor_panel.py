@@ -265,6 +265,9 @@ class SimPlSyntaxHighlighter(QSyntaxHighlighter):
         flags = re.IGNORECASE if ignorecase else 0
         return re.compile(joined, flags)
 
+    #: un gros texte se pose: rien à colorer avant qu'il soit là
+    en_pose = False
+
     def set_lazy(self, enabled: bool):
         """Active la coloration a la demande et oublie ce qui est fait."""
         self._lazy = bool(enabled)
@@ -273,7 +276,7 @@ class SimPlSyntaxHighlighter(QSyntaxHighlighter):
 
     def highlight_window(self, first: int, last: int):
         """Colore les lignes [first, last] pas encore traitees."""
-        if not self._lazy:
+        if not self._lazy or self.en_pose:
             return
         doc = self.document()
         if doc is None:
@@ -296,7 +299,7 @@ class SimPlSyntaxHighlighter(QSyntaxHighlighter):
             self.rehighlightBlock(block)
 
     def highlightBlock(self, text: str):
-        if not text:
+        if self.en_pose or not text:
             return
         if self._lazy:
             num = self.currentBlock().blockNumber()
@@ -526,7 +529,14 @@ class CodeEditor(QPlainTextEdit):
         if self._highlighter is not None:
             self._highlighter.set_lazy(
                 text.count("\n") > self._lazy_min_lines)
-        super().setPlainText(text)
+            # (Qt demande l'affichage en cours de route: sans cela, chacune
+            # des 600 000 lignes appelait quand même la coloration)
+            self._highlighter.en_pose = self._highlighter._lazy
+        try:
+            super().setPlainText(text)
+        finally:
+            if self._highlighter is not None:
+                self._highlighter.en_pose = False
         # Regions de pliage lues sur le TEXTE: passer par les
         # QTextBlock coutait 350 ms sur 88 000 lignes
         self._compute_fold_regions(text)
@@ -687,6 +697,13 @@ class CodeEditor(QPlainTextEdit):
             if lignes is not None:
                 if i >= len(lignes):
                     break
+                if seq_start >= 0 and pass_start < 0 \
+                        and pass_regions >= _MAX_PASS_REGIONS:
+                    # plus de passe à replier: droit à la séquence suivante
+                    i = next((k for k in range(i, len(lignes))
+                              if '$$$' in lignes[k]), len(lignes))
+                    if i >= len(lignes):
+                        break
                 text = lignes[i].strip()
             else:
                 if not block.isValid():

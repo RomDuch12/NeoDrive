@@ -9,6 +9,7 @@ import re
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
+from src.core import noyau
 from src.core.sim_cycles import sans_sequences
 
 _HISTORY_HEADER = "# --- Historique NeoDrive ---"
@@ -605,24 +606,146 @@ def _sequence_line_range(lines: List[str], sequence: str = ""):
     return spans
 
 
+def sequences_du_texte(code: str) -> List[Tuple[str, str]]:
+    """[(nom, texte)] des séquences, sans leur ligne « $$$ »: les mêmes
+    lignes que `_sequence_line_range`, sans couper le programme en lignes
+    (des centaines de milliers)."""
+    textes, debut, nom, i = [], -1, "", code.find('$$$')
+    while i >= 0:
+        ligne = code.rfind('\n', 0, i) + 1
+        fin = code.find('\n', i)
+        fin = len(code) if fin < 0 else fin
+        if not code[ligne:i].strip():
+            if debut >= 0:
+                textes.append((nom, code[debut:max(debut, ligne - 1)]))
+            nom, debut = code[i + 3:fin].strip(), fin + 1
+        i = code.find('$$$', fin)
+    if debut >= 0:
+        textes.append((nom, code[debut:]))
+    return textes
+
+
+def _niveaux_du_texte(texte: str) -> set:
+    """`noyau.niveaux`, en Python."""
+    niveaux = set()
+    for ln in texte.split('\n'):
+        stripped = ln.strip()
+        if _SEQ_CUT_RE.match(stripped):
+            m = _SEQ_Z_RE.search(stripped)
+            if m:
+                niveaux.add(float(m.group(2)))
+    return niveaux
+
+
 def sequence_z_levels(code: str, sequence: str = "") -> List[float]:
     """Niveaux de passe (Z ≤ 0) d'une séquence, du plus haut au plus
     profond. Les dégagements (Z > 0) n'en sont pas."""
-    lines = code.split('\n')
-    levels = []
-    for start, end in _sequence_line_range(lines, sequence):
-        for ln in lines[start:end]:
-            stripped = ln.strip()
-            if stripped.startswith('#') or not _SEQ_CUT_RE.match(stripped):
-                continue
-            m = _SEQ_Z_RE.search(stripped)
-            if not m:
-                continue
-            val = round(float(m.group(2)), 4)
-            if val <= 0 and val not in levels:
-                levels.append(val)
-    levels.sort(reverse=True)
-    return levels
+    # (un ensemble: un relief a des centaines de milliers de Z différents)
+    levels = set()
+    for nom, texte in sequences_du_texte(code):
+        if sequence and nom != sequence:
+            continue
+        z = noyau.niveaux(texte) if noyau.actif() else None
+        if z is None:
+            z = _niveaux_du_texte(texte)
+        levels.update(round(v, 4) for v in z)
+    return sorted((z + 0.0 for z in levels if z <= 0), reverse=True)
+
+
+# ── Reprendre une passe ailleurs ──────────────────────────────────
+# Une passe part d'où la ligne d'avant a laissé l'outil. La recopier (ou
+# l'enlever) sans l'y ramener le ferait traverser la pièce: d'un contour
+# ouvert, il replongeait à la FIN et coupait droit vers le premier point.
+
+_SEQ_X_RE = re.compile(r'\bX\s*=\s*([^\s,]+)')
+_SEQ_Y_RE = re.compile(r'\bY\s*=\s*([^\s,]+)')
+_SEQ_FEED_RE = re.compile(r'^Feed\b')
+
+
+def _au_niveau(z: float, niveau: float) -> bool:
+    """`niveau` est arrondi au dix-millième; les séquences écrivent plus
+    de décimales."""
+    return abs(round(z, 4) - niveau) < _EPS
+
+
+class _Place:
+    """Où est l'outil, et à quelle avance: X et Y (leur texte, None tant
+    qu'on ne les a pas lus) et la dernière ligne « Feed … »."""
+
+    def __init__(self, x=None, y=None, feed=None):
+        self.x, self.y, self.feed = x, y, feed
+
+    def copie(self) -> '_Place':
+        return _Place(self.x, self.y, self.feed)
+
+    def suivre(self, ligne: str) -> None:
+        if _SEQ_FEED_RE.match(ligne):
+            self.feed = ligne
+        elif _SEQ_MOVE_RE.match(ligne):
+            mx, my = _SEQ_X_RE.search(ligne), _SEQ_Y_RE.search(ligne)
+            self.x = mx.group(1) if mx else self.x
+            self.y = my.group(1) if my else self.y
+
+    @staticmethod
+    def _meme(a, b) -> bool:
+        if a == b:
+            return True
+        try:
+            return abs(float(a) - float(b)) < 1e-4
+        except (TypeError, ValueError):
+            return False
+
+    def au_meme_point(self, autre: '_Place') -> bool:
+        return self._meme(self.x, autre.x) and self._meme(self.y, autre.y)
+
+
+class _PasseIllisible(Exception):
+    """On ne sait pas où commence ou finit la passe: n'en rien faire
+    plutôt que d'inventer un parcours."""
+
+
+def _aller(de: _Place, vers: _Place, degagement, indent="") -> List[str]:
+    """Les lignes qui mènent l'outil de `de` à `vers` par le haut."""
+    lignes = []
+    if not de.au_meme_point(vers):
+        # (un axe que la séquence n'a jamais nommé n'a pas bougé non plus)
+        if degagement is None or (vers.x is None and de.x is not None) \
+                or (vers.y is None and de.y is not None):
+            raise _PasseIllisible
+        ou = "".join(f" {axe}={v}" for axe, v in
+                     (("X", vers.x), ("Y", vers.y)) if v is not None)
+        lignes += [f"{indent}Rapid Z={degagement}", f"{indent}Rapid{ou}"]
+    if vers.feed and vers.feed != de.feed:
+        lignes.append(indent + vers.feed)
+    return lignes
+
+
+def _places(lines, start, end) -> Tuple[List[_Place], List]:
+    """Avant chaque ligne de la séquence (et après la dernière): la place
+    de l'outil, et le Z de dégagement en cours."""
+    place, haut = _Place(), None
+    places, hauts = [place], []
+    premier = None
+    for i in range(start, end):
+        hauts.append(haut)
+        s = lines[i].strip()
+        if _SEQ_FEED_RE.match(s) or _SEQ_MOVE_RE.match(s):
+            place = place.copie()
+            place.suivre(s)
+            m = _SEQ_Z_RE.search(s)
+            if m and float(m.group(2)) > 0:
+                haut = m.group(2)
+                premier = premier or haut
+        places.append(place)
+    hauts.append(haut)
+    return places, [premier if h is None else h for h in hauts]
+
+
+def _compensee(lines, start, end) -> bool:
+    """La séquence corrige-t-elle le rayon? Une passe recopiée devrait
+    alors refaire son entrée: on ne sait pas l'inventer."""
+    return any(re.match(r'ToolCompensation\s+(?!Off\b)', lines[i].strip())
+               for i in range(start, end))
 
 
 def truncate_sequence_below(code: str, z_max: float,
@@ -652,13 +775,18 @@ def truncate_sequence_below(code: str, z_max: float,
         clamp_level = max(too_deep)
 
     count = 0
-    for start, end in _sequence_line_range(lines, sequence):
+    for start, end in reversed(_sequence_line_range(lines, sequence)):
+        places, hauts = _places(lines, start, end)
+        reel = _Place()           # l'outil, sans les lignes commentées
+        z_reel = None
+        sortie = []
         current_z = None
         dropped = False
         for i in range(start, end):
             ln = lines[i]
             stripped = ln.strip()
             if stripped.startswith('#') or not _SEQ_MOVE_RE.match(stripped):
+                sortie.append(ln)
                 continue
             indent = ln[:len(ln) - len(ln.lstrip())]
             m = _SEQ_Z_RE.search(stripped)
@@ -666,19 +794,42 @@ def truncate_sequence_below(code: str, z_max: float,
                 current_z = float(m.group(2))
                 if current_z > 0:
                     dropped = False       # dégagement: toujours gardé
-                    continue
-                if clamp_level is not None \
-                        and abs(current_z - clamp_level) < _EPS:
-                    lines[i] = indent + _SEQ_Z_RE.sub(
+                elif clamp_level is not None \
+                        and _au_niveau(current_z, clamp_level):
+                    ln = indent + _SEQ_Z_RE.sub(
                         lambda mm: f"{mm.group(1)}{z_max:g}", stripped)
                     current_z = z_max
                     dropped = False
                     count += 1
-                    continue
-                dropped = current_z < z_max - _EPS
+                else:
+                    dropped = round(current_z, 4) < z_max - _EPS
             if dropped:
-                lines[i] = f"{indent}# {stripped}"
+                sortie.append(f"{indent}# {stripped}")
                 count += 1
+                continue
+            avant, apres = places[i - start], places[i - start + 1]
+            if not reel.au_meme_point(avant):
+                # des lignes commentées menaient ici: y venir par le haut
+                en_haut = current_z is not None and current_z > 0
+                haut = m.group(2) if m and en_haut else hauts[i - start]
+                seul = _Place()
+                seul.suivre(stripped)
+                if seul.x is None and seul.y is None and m and en_haut:
+                    sortie.append(ln)     # on se dégage: bouger ensuite
+                    z_reel = current_z
+                    continue
+                if seul.x is None or seul.y is None or not en_haut:
+                    try:
+                        sortie += _aller(_Place(reel.x, reel.y),
+                                         _Place(avant.x, avant.y), haut,
+                                         indent)
+                    except _PasseIllisible:
+                        pass
+                elif z_reel is not None and z_reel <= 0:
+                    sortie.append(f"{indent}Rapid Z={haut}")
+            sortie.append(ln)
+            reel, z_reel = apres, current_z
+        lines[start:end] = sortie
     return "\n".join(lines), count
 
 
@@ -715,39 +866,21 @@ def extend_sequence_depth(code: str, z_target: float,
     count = 0
     # Traiter les séquences de la fin vers le début: les insertions ne
     # décalent alors pas les indices restant à traiter
-    for start, end in reversed(_sequence_line_range(lines, sequence)):
-        blocks = []          # (début, fin) des passes les plus basses
-        i = start
-        while i < end:
-            stripped = lines[i].strip()
-            m = (None if stripped.startswith('#')
-                 or not _SEQ_CUT_RE.match(stripped)
-                 else _SEQ_Z_RE.search(stripped))
-            if not m or abs(float(m.group(2)) - deepest) >= _EPS:
-                i += 1
-                continue
-            j = i + 1
-            while j < end:
-                nxt = lines[j].strip()
-                if nxt.startswith('#') or not _SEQ_MOVE_RE.match(nxt):
-                    break
-                zm = _SEQ_Z_RE.search(nxt)
-                if zm and abs(float(zm.group(2)) - deepest) >= _EPS:
-                    break     # dégagement ou passe suivante
-                j += 1
-            blocks.append((i, j))
-            i = j
-        for b_start, b_end in reversed(blocks):
-            block = lines[b_start:b_end]
-            extra = []
-            for level in new_levels:
-                for ln in block:
-                    extra.append(_SEQ_Z_RE.sub(
-                        lambda mm: (f"{mm.group(1)}{level:g}"
-                                    if abs(float(mm.group(2)) - deepest)
-                                    < _EPS else mm.group(0)), ln))
-                count += 1
-            lines[b_end:b_end] = extra
+    try:
+        for start, end in reversed(_sequence_line_range(lines, sequence)):
+            places, hauts = _places(lines, start, end)
+            blocs = _blocs_de_passe(lines, start, end, deepest)
+            for b_start, b_end in reversed(blocs):
+                debut, fin = places[b_start - start], places[b_end - start]
+                extra = []
+                for level in new_levels:
+                    extra += _aller(fin, debut, hauts[b_start - start])
+                    extra += _passe_au_niveau(lines[b_start:b_end], deepest,
+                                              level)
+                    count += 1
+                lines[b_end:b_end] = extra
+    except _PasseIllisible:
+        return code, 0
     return "\n".join(lines), count
 
 
@@ -827,33 +960,52 @@ def set_sequence_depth(code: str, z_target: float,
 
 
 def _blocs_de_passe(lines, start, end, level):
-    """Spans (i, j) des blocs de lignes de COUPE à ce niveau Z.
+    """Spans (i, j) des passes à ce niveau Z.
 
-    Un bloc commence à une ligne de coupe dont le Z explicite vaut
-    `level`, et s'étend aux lignes de MOUVEMENT suivantes qui restent à
-    ce Z (Z absent = hérité, coordonnées modales)."""
+    Une passe commence à une ligne de coupe dont le Z explicite vaut
+    `level`, et s'étend aux MOUVEMENTS suivants qui restent à ce Z (Z
+    absent = hérité, coordonnées modales), avances comprises: « Feed
+    Finishing » entre la plongée et le contour ne finit pas la passe."""
+    if _compensee(lines, start, end):
+        raise _PasseIllisible
     blocs = []
     i = start
     while i < end:
         stripped = lines[i].strip()
-        m = (None if stripped.startswith('#')
-             or not _SEQ_CUT_RE.match(stripped)
+        m = (None if not _SEQ_CUT_RE.match(stripped)
              else _SEQ_Z_RE.search(stripped))
-        if not m or abs(float(m.group(2)) - level) >= _EPS:
+        if not m or not _au_niveau(float(m.group(2)), level):
             i += 1
             continue
-        j = i + 1
+        j = fin = i + 1
         while j < end:
             nxt = lines[j].strip()
-            if nxt.startswith('#') or not _SEQ_MOVE_RE.match(nxt):
-                break
-            zm = _SEQ_Z_RE.search(nxt)
-            if zm and abs(float(zm.group(2)) - level) >= _EPS:
+            if _SEQ_MOVE_RE.match(nxt):
+                zm = _SEQ_Z_RE.search(nxt)
+                if zm and not _au_niveau(float(zm.group(2)), level):
+                    break
+                fin = j + 1
+            elif nxt and not nxt.startswith('#') \
+                    and not _SEQ_FEED_RE.match(nxt):
+                # une autre commande au milieu du contour?
+                suite = next((s for s in (l.strip() for l in lines[j:end])
+                              if _SEQ_MOVE_RE.match(s)), "")
+                if suite and not _SEQ_Z_RE.search(suite):
+                    raise _PasseIllisible
                 break
             j += 1
-        blocs.append((i, j))
-        i = j
+        blocs.append((i, fin))
+        i = fin
     return blocs
+
+
+def _passe_au_niveau(bloc, ancien: float, nouveau: float) -> List[str]:
+    """La passe recopiée à un autre Z, sans ses commentaires."""
+    return [_SEQ_Z_RE.sub(
+        lambda mm: (f"{mm.group(1)}{nouveau:g}"
+                    if _au_niveau(float(mm.group(2)), ancien)
+                    else mm.group(0)), ln)
+            for ln in bloc if ln.strip() and not ln.strip().startswith('#')]
 
 
 def set_pass_z(code: str, old_z: float, new_z: float,
@@ -872,7 +1024,8 @@ def set_pass_z(code: str, old_z: float, new_z: float,
             if stripped.startswith('#') or not _SEQ_CUT_RE.match(stripped):
                 continue
             m = _SEQ_Z_RE.search(stripped)
-            if not m or abs(float(m.group(2)) - old_z) >= _EPS:
+            if not m or not _au_niveau(float(m.group(2)),
+                                       round(old_z, 4)):
                 continue
             indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
             lines[i] = indent + _SEQ_Z_RE.sub(
@@ -886,11 +1039,18 @@ def remove_pass(code: str, z: float, sequence: str = "") -> Tuple[str, int]:
     Rend le code et le nombre de blocs retirés."""
     lines = code.split('\n')
     total = 0
-    for start, end in reversed(_sequence_line_range(lines, sequence)):
-        for b_start, b_end in reversed(_blocs_de_passe(
-                lines, start, end, z)):
-            del lines[b_start:b_end]
-            total += 1
+    try:
+        for start, end in reversed(_sequence_line_range(lines, sequence)):
+            places, hauts = _places(lines, start, end)
+            for b_start, b_end in reversed(_blocs_de_passe(
+                    lines, start, end, z)):
+                # la suite part du bout de cette passe
+                lines[b_start:b_end] = _aller(
+                    places[b_start - start], places[b_end - start],
+                    hauts[b_start - start])
+                total += 1
+    except _PasseIllisible:
+        return code, 0
     return "\n".join(lines), total
 
 
@@ -915,28 +1075,35 @@ def add_pass(code: str, new_z: float, sequence: str = "",
 
     lines = code.split('\n')
     count = 0
-    for start, end in reversed(_sequence_line_range(lines, sequence)):
-        src_blocs = _blocs_de_passe(lines, start, end, source)
-        if not src_blocs:
-            continue
-        # Point d'insertion: juste avant la 1re passe PLUS PROFONDE que
-        # new_z (Z plus négatif), sinon après le dernier bloc source
-        plus_profondes = [z for z in levels if z < new_z - _EPS]
-        insert_at = src_blocs[-1][1]
-        if plus_profondes:
-            cible = max(plus_profondes)   # la moins profonde des + basses
-            blocs_cible = _blocs_de_passe(lines, start, end, cible)
-            if blocs_cible:
-                insert_at = blocs_cible[0][0]
-        for b_start, b_end in reversed(src_blocs):
-            bloc = lines[b_start:b_end]
-            copie = [_SEQ_Z_RE.sub(
-                lambda mm: (f"{mm.group(1)}{new_z:g}"
-                            if abs(float(mm.group(2)) - source) < _EPS
-                            else mm.group(0)), ln)
-                     for ln in bloc]
+    try:
+        for start, end in reversed(_sequence_line_range(lines, sequence)):
+            src_blocs = _blocs_de_passe(lines, start, end, source)
+            if not src_blocs:
+                continue
+            places, hauts = _places(lines, start, end)
+            # Point d'insertion: juste avant la 1re passe PLUS PROFONDE que
+            # new_z (Z plus négatif), sinon après le dernier bloc source
+            plus_profondes = [z for z in levels if z < new_z - _EPS]
+            insert_at = src_blocs[-1][1]
+            if plus_profondes:
+                cible = max(plus_profondes)   # la moins profonde des + basses
+                blocs_cible = _blocs_de_passe(lines, start, end, cible)
+                if blocs_cible:
+                    insert_at = blocs_cible[0][0]
+            la = ici = places[insert_at - start]
+            copie = []
+            for b_start, b_end in src_blocs:
+                copie += _aller(ici, places[b_start - start],
+                                hauts[b_start - start])
+                copie += _passe_au_niveau(lines[b_start:b_end], source,
+                                          new_z)
+                ici = places[b_end - start]
+                count += 1
+            # la suite repart d'où elle partait
+            copie += _aller(ici, la, hauts[insert_at - start])
             lines[insert_at:insert_at] = copie
-            count += 1
+    except _PasseIllisible:
+        return code, 0
     return "\n".join(lines), count
 
 

@@ -795,6 +795,15 @@ class SimPlGenerator:
         def _cap_feed(m):
             return m.group(1) + str(min(int(m.group(2)), feed_limit))
 
+        # (les séquences de la fin n'ont ni régime ni avance: on n'en relit
+        # pas les centaines de milliers de lignes)
+        from src.core.sim_cycles import sans_sequences
+        tete = sans_sequences(code, 'Rpm', 'SetFeedTechnology', 'finishing=',
+                              'approach=', 'plunge=', 'ramp=', 'roughing=')
+        if len(tete) < len(code):
+            return (self._apply_machine_limits(tete[:-1]) + "\n"
+                    + code[len(tete):])
+
         out = []
         #: dans un « SetFeedTechnology ( » ouvert sur plusieurs lignes
         #: (l'écriture des fichiers Datron): ses avances sont plafonnées

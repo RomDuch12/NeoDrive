@@ -18,12 +18,14 @@ mod matiere;
 mod parcours;
 mod raster;
 mod squelette;
+mod surfaces;
+mod texte;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// À relever à CHAQUE changement de signature: `noyau.py` refuse une
 /// bibliothèque d'une autre version (une DLL restée d'un ancien build).
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 
 pub(crate) const FAIT: i32 = 0;
 pub(crate) const ARGUMENTS: i32 = -1;

@@ -5,6 +5,7 @@ Reverse-engineering basique des commandes SimPl les plus courantes.
 
 import re
 from typing import Dict, Optional
+from src.core import noyau
 from src.core.program_model import ProgramModel, OperationInstance, ProjectSettings
 from src.core.sim_cycles import sans_sequences
 from src.core.tool_library import ToolLibrary
@@ -161,14 +162,22 @@ def empreinte_du_code(content: str) -> str:
     l'historique des lots en sont), sans les blancs ni l'indentation.
     Deux fichiers de même empreinte usinent pareil."""
     import hashlib
+    content = content.replace('﻿', '')
+    epure = noyau.epurer(content) if noyau.actif() else None
+    if epure is None:
+        epure = _lignes_executees(content).encode('utf-8', 'replace')
+    return hashlib.sha1(epure).hexdigest()[:16]
+
+
+def _lignes_executees(content: str) -> str:
+    """`noyau.epurer`, en Python."""
     lignes = []
-    for ligne in content.replace('﻿', '').splitlines():
+    for ligne in content.splitlines():
         ligne = ' '.join(ligne.split())
         if not ligne or ligne.startswith(('#', '//')):
             continue
         lignes.append(ligne)
-    return hashlib.sha1('\n'.join(lignes).encode(
-        'utf-8', 'replace')).hexdigest()[:16]
+    return '\n'.join(lignes)
 
 
 def lignes_ndmeta(pdict: dict) -> list:

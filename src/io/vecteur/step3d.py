@@ -29,6 +29,8 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
+from src.core import noyau
+
 from .stepread import StepError, Ref, lire_entites, _Modele, EPS
 from .dxfimport import Cancelled
 
@@ -42,6 +44,8 @@ _SOLIDES = ('MANIFOLD_SOLID_BREP', 'BREP_WITH_VOIDS', 'FACETED_BREP',
 
 #: une surface au-delà de ce nombre de triangles est allégée
 _MAX_TRI_FACE = 20000
+#: sommets × cellules d'une face, au-delà desquels on la coupe d'abord en deux
+DECOUPE_LOURDE = 200_000
 
 
 # ──── Transformations rigides (R 3×3, t 3) ────
@@ -955,17 +959,22 @@ class _Grille(_Param):
     courbe, extrusion): les points du contour sont projetés sur une
     grille fine puis affinés (Newton), et l'on triangule en (u, v)."""
     courbe = True
+    #: pas de Newton vers le pied d'un point
+    TOURS = 8
 
     def __init__(self, evaluer, u0, u1, v0, v1, tol, nu=40, nv=40,
-                 periode_u=0.0):
+                 periode_u=0.0, surface=None):
         self.f = evaluer
+        #: la B-spline du noyau (noyau.Surface), s'il s'en charge
+        self.surface = surface
         self.u0, self.u1, self.v0, self.v1 = u0, u1, v0, v1
         self.periode_u = periode_u
         us = np.linspace(u0, u1, nu)
         vs = np.linspace(v0, v1, nv)
         UU, VV = np.meshgrid(us, vs, indexing='ij')
         self._g_uv = np.column_stack([UU.ravel(), VV.ravel()])
-        self._g_p = self.f(self._g_uv)
+        self._g_p = (self.f(self._g_uv) if surface is None
+                     else surface.grille(us, vs))
         etendue = float(np.ptp(self._g_p, axis=0).max()) or 1.0
         # échelle (u, v) -> mm, pour des triangles bien formés
         du = np.linalg.norm(np.diff(self._g_p.reshape(nu, nv, 3), axis=0),
@@ -980,6 +989,14 @@ class _Grille(_Param):
         self.pas_v = (v1 - v0) * self.sv / n
 
     def _brut(self, P):
+        h = 1e-6 * max(self.u1 - self.u0, self.v1 - self.v0, 1e-9)
+        if noyau.actif():
+            uv = self._g_uv[noyau.proches(P, self._g_p)]
+            if self.surface is not None:
+                return self.surface.affiner(
+                    P, uv, (self.u0, self.u1, self.v0, self.v1), h,
+                    self.TOURS)
+            return self._affiner(P, uv, h)
         d2 = ((self._g_p[None, :, :] - P[:, None, :]) ** 2).sum(axis=2) \
             if len(P) * len(self._g_p) < 4e6 else None
         if d2 is None:
@@ -987,9 +1004,10 @@ class _Grille(_Param):
                             for p in P])
         else:
             idx = np.argmin(d2, axis=1)
-        uv = self._g_uv[idx].copy()
-        h = 1e-6 * max(self.u1 - self.u0, self.v1 - self.v0, 1e-9)
-        for _ in range(8):
+        return self._affiner(P, self._g_uv[idx].copy(), h)
+
+    def _affiner(self, P, uv, h):
+        for _ in range(self.TOURS):
             S = self.f(uv)
             Su = (self.f(uv + [h, 0.0]) - S) / h
             Sv = (self.f(uv + [0.0, h]) - S) / h
@@ -1127,11 +1145,16 @@ def _parametrage(m: _Mailleur, surf_ref, T, contour=None):
         v0, v1 = V[pv], V[len(V) - pv - 1]
         Pt = appliquer(T, P.reshape(-1, 3)).reshape(P.shape)
 
+        surface = (noyau.Surface(pu, pv, Pt, W, U, V)
+                   if noyau.actif() and noyau.Surface.possible(pu, pv)
+                   else None)
+
         def ev(UV, pu=pu, pv=pv, Pt=Pt, W=W, U=U, V=V):
             return _eval_bspline_surface(pu, pv, Pt, W, U, V, UV)
         nu = max(16, min(80, 6 * (P.shape[0] - pu + 1)))
         nv = max(16, min(80, 6 * (P.shape[1] - pv + 1)))
-        return _Grille(ev, u0, u1, v0, v1, tol, nu=nu, nv=nv)
+        return _Grille(surface.points if surface is not None else ev,
+                       u0, u1, v0, v1, tol, nu=nu, nv=nv, surface=surface)
     return None
 
 
@@ -1208,7 +1231,7 @@ def _eval_bspline_surface(pu, pv, P, W, U, V, UV):
 
 def _trianguler(param: _Param, boucles, tol, sens_face=True):
     import shapely
-    from shapely.geometry import Polygon, box
+    from shapely.geometry import Polygon
     from shapely.validation import make_valid
 
     loops = []
@@ -1287,7 +1310,9 @@ def _trianguler(param: _Param, boucles, tol, sens_face=True):
         poly = Polygon(ext, trous)
 
     if not poly.is_valid:
-        poly = make_valid(poly)
+        # (une boucle qui se recoupe: réparée, elle peut traîner des lignes;
+        # couper un tel mélange coûte dix fois plus cher)
+        poly = shapely.multipolygons(_polygones(make_valid(poly)))
     if poly.is_empty or poly.area <= 0:
         return None
     morceaux = [poly]
@@ -1298,33 +1323,61 @@ def _trianguler(param: _Param, boucles, tol, sens_face=True):
         nu = max(1, min(200, int(math.ceil((x1 - x0) / pu))))
         nv = max(1, min(200, int(math.ceil((y1 - y0) / pv))))
         if nu * nv > 1:
-            morceaux = []
-            for i in range(nu):
-                for j in range(nv):
-                    cel = box(x0 + (x1 - x0) * i / nu,
-                              y0 + (y1 - y0) * j / nv,
-                              x0 + (x1 - x0) * (i + 1) / nu,
-                              y0 + (y1 - y0) * (j + 1) / nv)
-                    inter = poly.intersection(cel)
-                    if not inter.is_empty and inter.area > 0:
-                        morceaux.append(inter)
-    tris = []
-    for m in morceaux:
-        geoms = getattr(m, 'geoms', [m])
-        for g in geoms:
-            if g.geom_type != 'Polygon' or g.area <= 0:
-                continue
-            cdt = shapely.constrained_delaunay_triangles(g)
-            for tri in getattr(cdt, 'geoms', []):
-                c = np.array(tri.exterior.coords)[:3]
-                if len(c) == 3:
-                    tris.append(c)
-    if not tris:
+            morceaux = _en_cellules(poly, np.arange(nu + 1), np.arange(nv + 1),
+                                    (x0, y0, x1, y1, nu, nv))
+    # le polygone, ou les morceaux d'un ensemble; ni lignes ni points
+    parts = _polygones(np.asarray(morceaux, dtype=object))
+    if not len(parts):
         return None
-    UV = np.array(tris).reshape(-1, 2)
+    tris = shapely.get_parts(shapely.constrained_delaunay_triangles(parts))
+    # (un triangle: quatre points, le dernier sur le premier)
+    tris = tris[shapely.get_num_coordinates(tris) == 4]
+    if not len(tris):
+        return None
+    UV = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3].reshape(-1, 2)
     if len(UV) > 3 * _MAX_TRI_FACE:
         UV = UV[:3 * _MAX_TRI_FACE]
     return param.point(UV).reshape(-1, 3, 3)
+
+
+def _polygones(formes) -> np.ndarray:
+    """Les polygones d'une ou de plusieurs formes, sans leurs lignes ni
+    leurs points (un ensemble peut en contenir un autre)."""
+    import shapely
+    parts = shapely.get_parts(shapely.get_parts(formes))
+    return parts[(shapely.get_type_id(parts) == 3)
+                 & (shapely.area(parts) > 0)]
+
+
+def _en_cellules(poly, I, J, grille) -> np.ndarray:
+    """Les morceaux de `poly` dans les cellules des colonnes `I` et des
+    rangées `J` (les rangs de leurs bords), colonne après colonne."""
+    import shapely
+    x0, y0, x1, y1, nu, nv = grille
+    X = x0 + (x1 - x0) * I / nu
+    Y = y0 + (y1 - y0) * J / nv
+    n, m = len(I) - 1, len(J) - 1
+    if n * m > 3 and shapely.get_num_coordinates(poly) * n * m \
+            > DECOUPE_LOURDE:
+        # une face de milliers de sommets (un filet, un texte): la couper
+        # en deux d'abord, pour que chaque cellule n'en relise que sa part
+        if n >= m:
+            k = n // 2
+            bords = [(I[:k + 1], J), (I[k:], J)]
+            boites = [(X[0], Y[0], X[k], Y[-1]), (X[k], Y[0], X[-1], Y[-1])]
+        else:
+            k = m // 2
+            bords = [(I, J[:k + 1]), (I, J[k:])]
+            boites = [(X[0], Y[0], X[-1], Y[k]), (X[0], Y[k], X[-1], Y[-1])]
+        return np.concatenate([
+            _en_cellules(shapely.intersection(poly, shapely.box(*b)), i, j,
+                         grille) for (i, j), b in zip(bords, boites)])
+    i, j = np.repeat(np.arange(n), m), np.tile(np.arange(m), n)
+    # (toute la grille d'un appel: cellule par cellule, l'habillage de
+    # shapely coûtait plus que la géométrie)
+    morceaux = shapely.intersection(
+        poly, shapely.box(X[i], Y[j], X[i + 1], Y[j + 1]))
+    return morceaux[shapely.area(morceaux) > 0]
 
 
 def _derouler(u, P):
@@ -1470,6 +1523,8 @@ def dans_la_matiere(triangles, points) -> np.ndarray:
     P = np.atleast_2d(np.asarray(points, dtype=float))
     if not len(T) or not len(P):
         return np.zeros(len(P), dtype=bool)
+    if noyau.actif():
+        return noyau.dedans(T, P, _RAYON)
     d = _RAYON
     v0 = T[:, 0]
     e1, e2 = T[:, 1] - v0, T[:, 2] - v0
@@ -1482,7 +1537,7 @@ def dans_la_matiere(triangles, points) -> np.ndarray:
         s_ = p - v0
         u = f * (s_ * h).sum(axis=1)
         q = np.cross(s_, e1)
-        v = f * (q @ d)
+        v = f * (q * d).sum(axis=1)
         t = f * (e2 * q).sum(axis=1)
         traverse = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-9)
         sortie[i] = int(traverse.sum()) % 2 == 1

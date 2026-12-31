@@ -1,6 +1,7 @@
 """Le noyau de calcul, en Rust (dossier noyau/): les boucles que ni Python ni
 numpy ne font vite — la matière enlevée, les cartes de hauteurs, le squelette
-d'une image, l'image de la vue 3D, la lecture des séquences.
+d'une image, l'image de la vue 3D, la lecture des séquences, les surfaces
+d'une pièce STEP.
 
 La bibliothèque (`neodrive_noyau.dll`) sort de `tools/construire_noyau.py`;
 l'exe l'emporte. Sans elle, NeoDrive fait la même chose en Python, plus
@@ -22,7 +23,7 @@ from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_void
 import numpy as np
 
 #: la version de l'interface: celle de noyau/src/lib.rs
-ABI = 1
+ABI = 2
 NOM = 'neodrive_noyau.dll'
 
 #: les genres d'outil (noyau/src/matiere.rs) — « filet » coupe comme une plate
@@ -68,6 +69,17 @@ class Plume(Structure):
                 ('lisse', c_int64)]
 
 
+class Trace(Structure):
+    _fields_ = [('segments', c_int64), ('mouvements', c_int64),
+                ('z_bas', c_double), ('z_haut', c_double)]
+
+
+class Bspline(Structure):
+    _fields_ = [('pu', c_int64), ('pv', c_int64), ('nu', c_int64),
+                ('nv', c_int64), ('poles', c_void_p), ('poids', c_void_p),
+                ('u', c_void_p), ('v', c_void_p)]
+
+
 _V, _N, _D = c_void_p, c_int64, c_double
 _SIGNATURES = {
     'nd_enlever': [_V, POINTER(Brut), _V, _V, _N, _V, _V, _V, _V, _V, _N,
@@ -81,9 +93,18 @@ _SIGNATURES = {
                     _V, _V, _V, _V, _V, _N],
     'nd_compter': [_V, _N, POINTER(Bilan)],
     'nd_parcours': [_V, _N, _N, _N, _D, _V, _V, _V, _V, _N, POINTER(Bilan)],
+    'nd_niveaux': [_V, _N, _V, _N, POINTER(_N)],
+    'nd_trace': [_V, _N, _V, _N, POINTER(Trace)],
+    'nd_bornes': [_V, _N, _V],
+    'nd_epurer': [_V, _N, _V, POINTER(_N)],
     'nd_opaques': [_V, _V, _V, _V, _N, _N, _N, _V, _V],
     'nd_transparents': [_V, _V, _V, _V, _V, _N, _N, _N, _V, _V, _V],
     'nd_traits': [_V, _N, POINTER(Plume), _N, _N, _V, _V, _V],
+    'nd_bspline': [POINTER(Bspline), _V, _N, _V],
+    'nd_bspline_grille': [POINTER(Bspline), _V, _N, _V, _N, _V],
+    'nd_proches': [_V, _N, _V, _N, _V],
+    'nd_affiner': [POINTER(Bspline), _V, _N, _V, _D, _N, _V],
+    'nd_dedans': [_V, _N, _V, _N, _V, _V],
 }
 
 
@@ -298,6 +319,84 @@ def retirer_escaliers(m) -> None:
     _verifier(_lib().nd_retirer_escaliers(m.ctypes.data, h, w), "escaliers")
 
 
+# ───────────────────────── les surfaces STEP ─────────────────────────
+
+#: le degré le plus haut que le noyau évalue
+DEGRE_MAX = 15
+
+
+class Surface:
+    """Une surface B-spline, rangée une fois pour toutes ses évaluations."""
+
+    def __init__(self, pu, pv, poles, poids, u, v):
+        nu, nv = len(poles), len(poles[0])
+        if not (1 <= pu <= DEGRE_MAX and 1 <= pv <= DEGRE_MAX
+                and nu > pu and nv > pv):
+            raise ValueError("B-spline hors du noyau")
+        # (gardés ici: la structure n'en tient que les adresses)
+        self._tableaux = (_lu(poles, np.float64, (nu, nv, 3)),
+                          _lu(poids, np.float64, (nu, nv)),
+                          _lu(u, np.float64, (nu + pu + 1,)),
+                          _lu(v, np.float64, (nv + pv + 1,)))
+        self._c = Bspline(pu, pv, nu, nv,
+                          *(a.ctypes.data for a in self._tableaux))
+
+    @staticmethod
+    def possible(pu, pv) -> bool:
+        return 1 <= pu <= DEGRE_MAX and 1 <= pv <= DEGRE_MAX
+
+    def points(self, uv) -> np.ndarray:
+        uv = _lu(uv, np.float64, (len(uv), 2))
+        sortie = np.empty((len(uv), 3))
+        _verifier(_lib().nd_bspline(byref(self._c), uv.ctypes.data, len(uv),
+                                    sortie.ctypes.data), "surface B-spline")
+        return sortie
+
+    def grille(self, us, vs) -> np.ndarray:
+        """Les points de chaque u avec chaque v (v change le plus vite)."""
+        us, vs = _lu(us, np.float64, (len(us),)), _lu(vs, np.float64,
+                                                      (len(vs),))
+        sortie = np.empty((len(us) * len(vs), 3))
+        _verifier(_lib().nd_bspline_grille(
+            byref(self._c), us.ctypes.data, len(us), vs.ctypes.data, len(vs),
+            sortie.ctypes.data), "surface B-spline")
+        return sortie
+
+    def affiner(self, points, uv, bornes, h: float, tours: int) -> np.ndarray:
+        """Les (u, v) des `points`, cherchés depuis les départs `uv`."""
+        p = _lu(points, np.float64, (len(points), 3))
+        uv = np.array(uv, dtype=np.float64, order='C')
+        if uv.shape != (len(p), 2):
+            raise ValueError("un départ (u, v) par point")
+        b = _lu(bornes, np.float64, (4,))
+        _verifier(_lib().nd_affiner(
+            byref(self._c), p.ctypes.data, len(p), b.ctypes.data, float(h),
+            int(tours), uv.ctypes.data), "projection sur une surface")
+        return uv
+
+
+def proches(points, grille) -> np.ndarray:
+    """Pour chaque point, le rang du plus proche point de la grille."""
+    p = _lu(points, np.float64, (len(points), 3))
+    g = _lu(grille, np.float64, (len(grille), 3))
+    rangs = np.empty(len(p), dtype=np.int64)
+    _verifier(_lib().nd_proches(p.ctypes.data, len(p), g.ctypes.data, len(g),
+                                rangs.ctypes.data), "points proches")
+    return rangs
+
+
+def dedans(triangles, points, rayon) -> np.ndarray:
+    """Chaque point est-il dans le solide? (parité des traversées)"""
+    t = _lu(triangles, np.float64, (len(triangles), 3, 3))
+    p = _lu(points, np.float64, (len(points), 3))
+    d = _lu(rayon, np.float64, (3,))
+    sortie = np.empty(len(p), dtype=np.uint8)
+    _verifier(_lib().nd_dedans(
+        t.ctypes.data, len(t), p.ctypes.data, len(p), d.ctypes.data,
+        sortie.ctypes.data), "côté de la matière")
+    return sortie.astype(bool)
+
+
 # ───────────────────────── les parcours ─────────────────────────
 
 class Lecteur:
@@ -368,6 +467,67 @@ def parcours(lignes, max_sommets: int, tolerance: float):
     m = bilan.ecrits
     return (x[:m], y[:m], z[:m], k[:m], bilan.mouvements, bilan.arcs, pas,
             bilan.longueur)
+
+
+def _texte(texte: str, erreurs: str = 'surrogatepass'):
+    octets = texte.encode('utf-8', erreurs)
+    return octets, ctypes.cast(ctypes.c_char_p(octets), c_void_p)
+
+
+def trace(texte: str, max_segments: int):
+    """Le tracé en plan d'une séquence: ([(x1, y1, x2, y2, coupe)],
+    (zmin, zmax), mouvements), ou None si elle se lit en Python."""
+    octets, ou = _texte(texte)
+    # (une ligne de mouvement fait au moins huit lettres)
+    place = min(int(max_segments), len(octets) // 8 + 1)
+    s = np.empty((place, 5))
+    t = Trace()
+    if _verifier(_lib().nd_trace(ou, len(octets), s.ctypes.data, place,
+                                 byref(t)), "tracé d'une séquence"):
+        return None
+    s = s[:t.segments]
+    segments = list(zip(*(s[:, k].tolist() for k in range(4)),
+                        (s[:, 4] != 0).tolist()))
+    z = (t.z_bas, t.z_haut) if t.z_bas <= t.z_haut else (None, None)
+    return segments, z, t.mouvements
+
+
+def bornes(texte: str):
+    """(xmin, xmax, ymin, ymax, zmin) des cotes d'un texte (infinies sans
+    cote), ou None s'il se lit en Python."""
+    octets, ou = _texte(texte)
+    b = np.empty(5)
+    if _verifier(_lib().nd_bornes(ou, len(octets), b.ctypes.data),
+                 "bornes d'un bloc"):
+        return None
+    return b.tolist()
+
+
+def epurer(texte: str):
+    """Le code (en octets) sans ses commentaires ni ses blancs en trop, ou
+    None s'il se lit en Python."""
+    octets, ou = _texte(texte, 'replace')
+    sortie = np.empty(max(1, len(octets)), dtype=np.uint8)
+    n = c_int64()
+    if _verifier(_lib().nd_epurer(ou, len(octets), sortie.ctypes.data,
+                                  byref(n)), "code sans commentaires"):
+        return None
+    return sortie[:n.value].tobytes()
+
+
+def niveaux(texte: str):
+    """Les Z différents des lignes de coupe d'un texte, triés; None si une
+    ligne se lit en Python."""
+    octets, ou = _texte(texte)
+    place, trouves = 4096, c_int64()
+    while True:
+        sortie = np.empty(place)
+        code = _verifier(_lib().nd_niveaux(
+            ou, len(octets), sortie.ctypes.data, place, byref(trouves)),
+            "niveaux Z")
+        if code != PLEIN:
+            return sortie[:trouves.value].tolist() if code == FAIT else None
+        place = trouves.value
 
 
 # ───────────────────────── l'image de la vue 3D ─────────────────────────

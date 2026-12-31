@@ -7397,6 +7397,13 @@ class ParameterFormWidget(QScrollArea):
     @staticmethod
     def _bornes_du_texte(text: str):
         import re as _re
+        from src.core import noyau
+        b = noyau.bornes(text) if noyau.actif() else None
+        if b is not None:
+            if b[0] > b[1] or b[2] > b[3]:
+                return None
+            return ((b[0], b[1]), (b[2], b[3]),
+                    b[4] if b[4] != float('inf') else None)
         xs, ys, zs = [], [], []
         for m in _re.finditer(r'\bX\s*=\s*([-+]?[\d.]+)', text):
             xs.append(float(m.group(1)))

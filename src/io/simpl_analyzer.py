@@ -11,6 +11,8 @@ import os
 import re
 from typing import Dict, List, Optional
 
+from src.core import noyau
+
 # Tool type="0068443G"  skipRestoring   # Fraise 2 dents
 # Tool name="4__14_Balay"   → nom d'outil, la RÉFÉRENCE est déclarée
 #   dans l'en-tête: @ ToolDescription: "Name":"...", "ArticleNr":"..." @
@@ -86,6 +88,20 @@ _SEQ_COORD_RE = re.compile(r'\b([XYZ])\s*=\s*([+-]?[\d.]+)')
 _SEQ_MAX_SEGMENTS = 15000
 
 
+def _sequences_du_noyau(content: str) -> Optional[Dict[str, Dict]]:
+    """`parse_sequences` par le noyau (None: à lire en Python)."""
+    from src.io.simpl_batch import sequences_du_texte
+    result: Dict[str, Dict] = {}
+    for nom, texte in sequences_du_texte(content):
+        lue = noyau.trace(texte, _SEQ_MAX_SEGMENTS)
+        if lue is None:
+            return None
+        segments, z_range, moves = lue
+        result[nom] = {'segments': segments, 'z_range': z_range,
+                       'moves': moves}
+    return result
+
+
 def parse_sequences(content: str) -> Dict[str, Dict]:
     """Parse les blocs '$$$ SEQUENCE_N' (fichiers Datron avec
     EmbeddedSequences). Coordonnées modales: les axes non mentionnés
@@ -94,6 +110,10 @@ def parse_sequences(content: str) -> Dict[str, Dict]:
     Retourne {nom: {'segments': [(x1,y1,x2,y2,cutting)], 'z_range':
     (zmin, zmax), 'moves': n}} — cutting=True quand le move est une
     coupe (Line/Arc) avec Z ≤ 0 (dans la matière)."""
+    if noyau.actif():
+        lues = _sequences_du_noyau(content)
+        if lues is not None:
+            return lues
     result: Dict[str, Dict] = {}
     current_name = None
     x = y = 0.0

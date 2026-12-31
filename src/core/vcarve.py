@@ -880,6 +880,24 @@ STRATEGIES = ("Anneaux + axe médian 3D", "Axe médian 3D seul",
               "Anneaux seuls")
 
 
+#: (la dernière zone, élargie de TOLERANCE_LIAISON et préparée)
+_derniere_elargie = (None, None)
+
+
+def _elargie(zone_vide):
+    """La zone et sa tolérance, gardées pour les liaisons suivantes:
+    l'élargir à chacune prenait les trois quarts du calcul d'une
+    gravure."""
+    global _derniere_elargie
+    pour, large = _derniere_elargie
+    if pour is not zone_vide:
+        import shapely
+        large = zone_vide.buffer(TOLERANCE_LIAISON, quad_segs=2)
+        shapely.prepare(large)
+        _derniere_elargie = (zone_vide, large)
+    return large
+
+
 def _segment_libre(zone_precedente, depart: Point,
                    arrivee: Point) -> bool:
     """Peut-on aller d'un point à l'autre SANS remonter ?
@@ -903,8 +921,7 @@ def _segment_libre(zone_precedente, depart: Point,
         # dégagement entre CHAQUE passe. Deux dixièmes de micron de
         # tolérance: sous le bruit de l'arrondi, très au-dessus de
         # rien qui puisse casser une fraise.
-        return bool(zone_precedente.buffer(TOLERANCE_LIAISON,
-                                           quad_segs=2).covers(trait))
+        return bool(_elargie(zone_precedente).covers(trait))
     except Exception:                          # pragma: no cover
         return False
 
