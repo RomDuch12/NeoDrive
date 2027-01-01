@@ -273,6 +273,92 @@ fn monter(sortie: &mut [f64], m: &[f64]) {
 // ── la distance aux parois ─────────────────────────────────────────────
 
 const LOIN: i64 = i64::MAX;
+/// Aucune source dans la colonne.
+const VIDE: u32 = u32::MAX / 2;
+
+/// Le long des colonnes, la distance (en cases) de chaque case à la source la
+/// plus proche, ou `VIDE`. (Un seul fil: la mémoire la limite, pas le calcul.)
+fn verticales(cases: &[u8], nx: usize, source: impl Fn(u8) -> bool) -> Vec<u32> {
+    let ny = cases.len() / nx;
+    let un_de_plus = |d: u32| (d + 1).min(VIDE);
+    let mut g = vec![0u32; ny * nx];
+    for (j, p) in cases.chunks(nx).enumerate() {
+        let (avant, ici) = g.split_at_mut(j * nx);
+        let ici = ici[..nx].iter_mut().zip(p);
+        if j == 0 {
+            ici.for_each(|(v, p)| *v = if source(*p) { 0 } else { VIDE });
+        } else {
+            for ((v, p), d) in ici.zip(&avant[(j - 1) * nx..]) {
+                *v = if source(*p) { 0 } else { un_de_plus(*d) };
+            }
+        }
+    }
+    for j in (0..ny - 1).rev() {
+        let (ici, apres) = g.split_at_mut((j + 1) * nx);
+        for (v, d) in ici[j * nx..].iter_mut().zip(&apres[..nx]) {
+            *v = (*v).min(un_de_plus(*d));
+        }
+    }
+    g
+}
+
+/// Les cases à `rayon` au plus (en cases, d'un centre à l'autre) d'une case de
+/// `masque`.
+///
+/// # Safety
+/// `masque` et `sortie`: ny·nx.
+#[no_mangle]
+pub unsafe extern "C" fn nd_proche(
+    masque: *const u8, ny: i64, nx: i64, rayon: f64, sortie: *mut u8,
+) -> i32 {
+    garde(|| {
+        if ny <= 0 || nx <= 0 || rayon.is_nan() {
+            return ARGUMENTS;
+        }
+        let (ny, nx) = (ny as usize, nx as usize);
+        let masque = std::slice::from_raw_parts(masque, ny * nx);
+        let sortie = std::slice::from_raw_parts_mut(sortie, ny * nx);
+        if rayon < 0.0 || !masque.iter().any(|m| *m != 0) {
+            sortie.fill(0);
+            return FAIT;
+        }
+        let g = verticales(masque, nx, |m| m != 0);
+        // à g lignes de là, la source porte sur `demi[g]` cases de chaque côté
+        let cote = ny.max(nx) as i64;
+        let porte = |d2: i64| (d2 as f64).sqrt() <= rayon;
+        let mut demi: Vec<i64> = Vec::new();
+        let mut w = (rayon.floor() as i64).min(cote);
+        for d in 0..=cote {
+            while w >= 0 && !porte(w * w + d * d) {
+                w -= 1;
+            }
+            if w < 0 {
+                break;
+            }
+            demi.push(w);
+        }
+        fils::par_bandes(sortie, nx, fils::combien(ny * nx * 3), |ja, bande| {
+            for (r, ligne) in bande.chunks_mut(nx).enumerate() {
+                let g = &g[(ja + r) * nx..(ja + r + 1) * nx];
+                let mut jusque = -1i64;
+                for (i, (v, d)) in ligne.iter_mut().zip(g).enumerate() {
+                    if let Some(w) = demi.get(*d as usize) {
+                        jusque = jusque.max(i as i64 + w);
+                    }
+                    *v = (i as i64 <= jusque) as u8;
+                }
+                let mut depuis = nx as i64;
+                for (i, (v, d)) in ligne.iter_mut().zip(g).enumerate().rev() {
+                    if let Some(w) = demi.get(*d as usize) {
+                        depuis = depuis.min(i as i64 - w);
+                    }
+                    *v |= (i as i64 >= depuis) as u8;
+                }
+            }
+        });
+        FAIT
+    })
+}
 
 /// La distance euclidienne exacte de chaque case à la plus proche case
 /// interdite (`permis` = 0), en cases. Rend 1, sans rien écrire, s'il n'y a
@@ -294,32 +380,8 @@ pub unsafe extern "C" fn nd_distance(
         if !permis.contains(&0) {
             return 1;
         }
-        // 1. le long des colonnes, la distance à la case interdite la plus
-        // proche (`vide`: aucune dans la colonne)
-        let vide = u32::MAX / 2;
-        let mut g = vec![0u32; ny * nx];
-        for j in 0..ny {
-            let (avant, ici) = g.split_at_mut(j * nx);
-            let ici = &mut ici[..nx];
-            let p = &permis[j * nx..(j + 1) * nx];
-            if j == 0 {
-                for (v, p) in ici.iter_mut().zip(p) {
-                    *v = if *p == 0 { 0 } else { vide };
-                }
-            } else {
-                let dessus = &avant[(j - 1) * nx..];
-                for ((v, p), d) in ici.iter_mut().zip(p).zip(dessus) {
-                    *v = if *p == 0 { 0 } else { (*d + 1).min(vide) };
-                }
-            }
-        }
-        for j in (0..ny - 1).rev() {
-            let (ici, apres) = g.split_at_mut((j + 1) * nx);
-            for (v, d) in ici[j * nx..].iter_mut().zip(&apres[..nx]) {
-                *v = (*v).min((*d + 1).min(vide));
-            }
-        }
-        // 2. le long des lignes, l'enveloppe basse des paraboles
+        let g = verticales(permis, nx, |p| p == 0);
+        // puis le long des lignes, l'enveloppe basse des paraboles
         // (Meijster, Roerdink et Hesselink), en entiers: exacte
         let fils = fils::combien(ny * nx * 8);
         fils::par_bandes(sortie, nx, fils, |ja, bande| {
@@ -328,7 +390,7 @@ pub unsafe extern "C" fn nd_distance(
                 let g = &g[(ja + k) * nx..(ja + k + 1) * nx];
                 let mut n = 0usize;
                 for (u, &gu) in g.iter().enumerate() {
-                    if gu >= vide {
+                    if gu >= VIDE {
                         continue;
                     }
                     let (u, g2) = (u as i64, gu as i64 * gu as i64);

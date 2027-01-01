@@ -12,6 +12,7 @@
 //! Codes rendus: 0 = fait; positif = un cas dit par la fonction; -1 = des
 //! arguments impossibles; -2 = une panique, rattrapée ici.
 
+mod anneaux;
 mod broche;
 mod cartes;
 mod fils;
@@ -26,7 +27,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// À relever à CHAQUE changement de signature: `noyau.py` refuse une
 /// bibliothèque d'une autre version (une DLL restée d'un ancien build).
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 
 pub(crate) const FAIT: i32 = 0;
 pub(crate) const ARGUMENTS: i32 = -1;

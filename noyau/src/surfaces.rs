@@ -299,6 +299,66 @@ fn croix(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// `usinage3d.rayons_libres`: le rayon qui part de chaque point vers
+/// `direction` (unitaire) sort-il de la pièce sans la toucher au-delà de
+/// `depart`?
+///
+/// # Safety
+/// `triangles`: n·9; `points`: m·3; `direction`: 3; `sortie`: m.
+#[no_mangle]
+pub unsafe extern "C" fn nd_rayons_libres(
+    triangles: *const f64, n: i64, points: *const f64, m: i64,
+    direction: *const f64, depart: f64, sortie: *mut u8,
+) -> i32 {
+    garde(|| {
+        if n < 0 || m < 0 {
+            return ARGUMENTS;
+        }
+        let (n, m) = (n as usize, m as usize);
+        let points = std::slice::from_raw_parts(points, m * 3);
+        let d = std::slice::from_raw_parts(direction, 3);
+        let d = [d[0], d[1], d[2]];
+        let sortie = std::slice::from_raw_parts_mut(sortie, m);
+        let facettes = facettes(std::slice::from_raw_parts(triangles, n * 9), d, 1e-12);
+        const JEU: f64 = 1e-9;
+        let fils = fils::combien(m.saturating_mul(facettes.len()) * 2);
+        fils::par_bandes(sortie, 1, fils, |premier, bande| {
+            for (k, s) in bande.iter_mut().enumerate() {
+                let i = 3 * (premier + k);
+                let p = [points[i], points[i + 1], points[i + 2]];
+                let touche = facettes.iter().any(|t| {
+                    let r = [p[0] - t.v0[0], p[1] - t.v0[1], p[2] - t.v0[2]];
+                    let u = t.f * scalaire(r, t.h);
+                    if !(-JEU..=1.0 + 2.0 * JEU).contains(&u) {
+                        return false;
+                    }
+                    let q = croix(r, t.e1);
+                    let v = t.f * scalaire(q, d);
+                    v >= -JEU && u + v <= 1.0 + JEU && t.f * scalaire(t.e2, q) > depart
+                });
+                *s = !touche as u8;
+            }
+        });
+        FAIT
+    })
+}
+
+/// Les triangles prêts pour des rayons de direction `d`, sans ceux qui lui
+/// sont parallèles.
+fn facettes(triangles: &[f64], d: [f64; 3], mince: f64) -> Vec<Facette> {
+    triangles
+        .chunks_exact(9)
+        .filter_map(|v| {
+            let v0 = [v[0], v[1], v[2]];
+            let e1 = [v[3] - v0[0], v[4] - v0[1], v[5] - v0[2]];
+            let e2 = [v[6] - v0[0], v[7] - v0[1], v[8] - v0[2]];
+            let h = croix(d, e2);
+            let a = scalaire(e1, h);
+            (a.abs() > mince).then(|| Facette { v0, e1, e2, h, f: 1.0 / a })
+        })
+        .collect()
+}
+
 struct Facette {
     v0: [f64; 3],
     e1: [f64; 3],
@@ -322,23 +382,11 @@ pub unsafe extern "C" fn nd_dedans(
             return ARGUMENTS;
         }
         let (n, m) = (n as usize, m as usize);
-        let t = std::slice::from_raw_parts(triangles, n * 9);
         let points = std::slice::from_raw_parts(points, m * 3);
         let d = std::slice::from_raw_parts(rayon, 3);
         let d = [d[0], d[1], d[2]];
         let sortie = std::slice::from_raw_parts_mut(sortie, m);
-        // (une facette parallèle au rayon ne se traverse pas)
-        let facettes: Vec<Facette> = t
-            .chunks_exact(9)
-            .filter_map(|v| {
-                let v0 = [v[0], v[1], v[2]];
-                let e1 = [v[3] - v0[0], v[4] - v0[1], v[5] - v0[2]];
-                let e2 = [v[6] - v0[0], v[7] - v0[1], v[8] - v0[2]];
-                let h = croix(d, e2);
-                let a = scalaire(e1, h);
-                (a.abs() > 1e-14).then(|| Facette { v0, e1, e2, h, f: 1.0 / a })
-            })
-            .collect();
+        let facettes = facettes(std::slice::from_raw_parts(triangles, n * 9), d, 1e-14);
         let fils = fils::combien(m.saturating_mul(facettes.len()) * 5);
         fils::par_bandes(sortie, 1, fils, |premier, bande| {
             for (k, s) in bande.iter_mut().enumerate() {

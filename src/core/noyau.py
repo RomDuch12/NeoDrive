@@ -23,7 +23,7 @@ from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_void
 import numpy as np
 
 #: la version de l'interface: celle de noyau/src/lib.rs
-ABI = 3
+ABI = 4
 NOM = 'neodrive_noyau.dll'
 
 #: les genres d'outil (noyau/src/matiere.rs) — « filet » coupe comme une plate
@@ -79,6 +79,12 @@ class Trace(Structure):
                 ('z_bas', c_double), ('z_haut', c_double)]
 
 
+class Plan(Structure):
+    _fields_ = [('ny', c_int64), ('nx', c_int64), ('x0', c_double),
+                ('y0', c_double), ('pas', c_double),
+                ('tolerance', c_double)]
+
+
 class Bspline(Structure):
     _fields_ = [('pu', c_int64), ('pv', c_int64), ('nu', c_int64),
                 ('nv', c_int64), ('poles', c_void_p), ('poids', c_void_p),
@@ -94,6 +100,10 @@ _SIGNATURES = {
     'nd_carte_piece': [_V, _N, _N, _N, _D, _D, _D, _V, _V, _D, _V],
     'nd_dilater': [_V, _N, _N, _V, _N, _V, _N],
     'nd_distance': [_V, _N, _N, _V],
+    'nd_anneaux': [_V, _V, POINTER(Plan), _V, _V, _V, _N, _V, POINTER(_V)],
+    'nd_anneaux_lire': [_V, _V, _V, _V],
+    'nd_simplifier': [_V, _N, _D, POINTER(_N)],
+    'nd_proche': [_V, _N, _N, _D, _V],
     'nd_amincir': [_V, _N, _N, _N],
     'nd_retirer_escaliers': [_V, _N, _N],
     'nd_sequence': [_V, _N, POINTER(Etat), POINTER(Feed), _N, _V, _N,
@@ -111,6 +121,7 @@ _SIGNATURES = {
     'nd_bspline_grille': [POINTER(Bspline), _V, _N, _V, _N, _V],
     'nd_proches': [_V, _N, _V, _N, _V],
     'nd_affiner': [POINTER(Bspline), _V, _N, _V, _D, _N, _V],
+    'nd_rayons_libres': [_V, _N, _V, _N, _V, _D, _V],
     'nd_dedans': [_V, _N, _V, _N, _V, _V],
 }
 
@@ -332,6 +343,56 @@ def distance(permis):
     return None if code else sortie
 
 
+def proche(masque, rayon: float) -> np.ndarray:
+    """Les cases à `rayon` au plus (en cases) d'une case de `masque`."""
+    masque = _lu(masque, bool)
+    ny, nx = masque.shape
+    sortie = np.empty((ny, nx), dtype=bool)
+    _verifier(_lib().nd_proche(masque.ctypes.data, ny, nx, float(rayon),
+                               sortie.ctypes.data), "cases proches")
+    return sortie
+
+
+def anneaux(champ, masque, grille, niveaux, tolerance=None) -> list:
+    """Les courbes de niveau de `champ`, coupées au masque et simplifiées
+    (`tolerance`; None: telles quelles): par niveau, ses polylignes."""
+    champ = _lu(champ, np.float64, (grille.ny, grille.nx))
+    masque = _lu(masque, bool, (grille.ny, grille.nx))
+    niveaux = _lu(np.atleast_1d(niveaux), np.float64)
+    xc = _lu(grille.xc, np.float64, (grille.nx,))
+    yc = _lu(grille.yc, np.float64, (grille.ny,))
+    plan = Plan(grille.ny, grille.nx, grille.x0, grille.y0, grille.pas,
+                -1.0 if tolerance is None else max(0.0, float(tolerance)))
+    compte, resultat = np.zeros(2, dtype=np.int64), c_void_p()
+    _verifier(_lib().nd_anneaux(
+        champ.ctypes.data, masque.ctypes.data, byref(plan), xc.ctypes.data,
+        yc.ctypes.data, niveaux.ctypes.data, len(niveaux),
+        compte.ctypes.data, byref(resultat)), "anneaux")
+    points = np.empty((int(compte[0]), 2))
+    fins, rangs = (np.empty(int(compte[1]), dtype=np.int64) for _ in range(2))
+    _verifier(_lib().nd_anneaux_lire(
+        resultat, points.ctypes.data, fins.ctypes.data, rangs.ctypes.data),
+        "anneaux")
+    sortie = [[] for _ in range(len(niveaux))]
+    debut = 0
+    for fin, rang in zip(fins.tolist(), rangs.tolist()):
+        sortie[rang].append(points[debut:fin])
+        debut = fin
+    return sortie
+
+
+def simplifier(points, tolerance: float) -> np.ndarray:
+    """Douglas-Peucker d'une polyligne (N, 2)."""
+    points = np.array(points, dtype=np.float64, order='C')
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("polyligne: (N, 2) attendu")
+    reste = c_int64()
+    _verifier(_lib().nd_simplifier(points.ctypes.data, len(points),
+                                   float(tolerance), byref(reste)),
+              "simplification")
+    return points[:reste.value]
+
+
 # ───────────────────────── le squelette ─────────────────────────
 
 def amincir(m, tours: int) -> bool:
@@ -413,6 +474,23 @@ def proches(points, grille) -> np.ndarray:
     _verifier(_lib().nd_proches(p.ctypes.data, len(p), g.ctypes.data, len(g),
                                 rangs.ctypes.data), "points proches")
     return rangs
+
+
+def rayons_libres(triangles, points, direction, depart: float) -> np.ndarray:
+    """Le rayon de chaque point vers `direction` (unitaire) sort-il sans
+    toucher un triangle au-delà de `depart`?"""
+    triangles = _lu(triangles, np.float64)
+    points = _lu(points, np.float64)
+    if triangles.ndim != 3 or triangles.shape[1:] != (3, 3) \
+            or points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError("(N, 3, 3) triangles et (M, 3) points attendus")
+    direction = _lu(direction, np.float64, (3,))
+    sortie = np.empty(len(points), dtype=bool)
+    _verifier(_lib().nd_rayons_libres(
+        triangles.ctypes.data, len(triangles), points.ctypes.data,
+        len(points), direction.ctypes.data, float(depart),
+        sortie.ctypes.data), "rayons")
+    return sortie
 
 
 def dedans(triangles, points, rayon) -> np.ndarray:

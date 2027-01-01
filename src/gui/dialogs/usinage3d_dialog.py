@@ -32,7 +32,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
 
 from src.gui.widgets import SpinCote
 
-COL_NOM, COL_OUTIL, COL_STRAT, COL_SUREP, COL_PASSE, COL_LAT = range(6)
+(COL_NOM, COL_OUTIL, COL_STRAT, COL_SUREP, COL_SUREP_XY, COL_PASSE,
+ COL_LAT) = range(7)
 STRATEGIES = {"niveaux": "Par niveaux", "balayage": "Balayage",
               "zconstant": "Z constant (parois)"}
 ROLES = {"ebauche": "Ébauche", "reprise": "Reprise", "finition": "Finition"}
@@ -320,9 +321,17 @@ class DialogueUsinage3D(QDialog):
         self.sp_tolerance.valueChanged.connect(self._precision_changee)
         self._precision_changee()
 
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["Étape", "Outil", "Stratégie", "Surép.", "Passe Z", "Pas lat."])
+            ["Étape", "Outil", "Stratégie", "Surép. Z", "Surép. XY",
+             "Passe Z", "Pas lat."])
+        for col, bulle in (
+                (COL_SUREP, "Matière laissée en Z: sur les fonds et les "
+                            "dessus (mm)"),
+                (COL_SUREP_XY, "Matière laissée sur les parois (mm). Une "
+                               "rainure trop étroite pour elle est "
+                               "ébauchée sans")):
+            self.table.horizontalHeaderItem(col).setToolTip(bulle)
         self.table.verticalHeader().setVisible(False)
         # trois étapes visibles au moins (la fenêtre est chargée)
         self.table.setMinimumHeight(118)
@@ -332,7 +341,8 @@ class DialogueUsinage3D(QDialog):
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.resizeSection(COL_NOM, 90)
         hdr.resizeSection(COL_OUTIL, 230)
-        hdr.resizeSection(COL_STRAT, 110)
+        hdr.resizeSection(COL_STRAT, 120)
+        hdr.resizeSection(COL_SUREP_XY, 120)
 
         self.pourquoi = QLabel("")
         self.pourquoi.setWordWrap(True)
@@ -906,6 +916,7 @@ class DialogueUsinage3D(QDialog):
             strat.currentIndexChanged.connect(self._oublier_resultat)
             self.table.setCellWidget(r, COL_STRAT, strat)
             for col, cle, maxi in ((COL_SUREP, 'surepaisseur', 5.0),
+                                   (COL_SUREP_XY, 'surepaisseur_xy', 5.0),
                                    (COL_PASSE, 'passe_z', 50.0),
                                    (COL_LAT, 'pas_lateral', 20.0)):
                 sp = SpinCote(decimales=3)
@@ -933,7 +944,9 @@ class DialogueUsinage3D(QDialog):
                 self.table.cellWidget(r, COL_SUREP).value(),
                 self.table.cellWidget(r, COL_PASSE).value() or 1.0,
                 self.table.cellWidget(r, COL_LAT).value() or 1.0,
-                nom_outil=t.name if t else ""))
+                nom_outil=t.name if t else "",
+                surepaisseur_xy=self.table.cellWidget(
+                    r, COL_SUREP_XY).value()))
         return gamme
 
     def _ajouter_etape(self) -> None:

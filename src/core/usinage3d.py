@@ -11,8 +11,10 @@ Tout le reste s'en déduit:
 - l'ÉBAUCHE par niveaux: à chaque cote, le centre de l'outil passe en
   anneaux parallèles aux parois (courbes de niveau de la distance aux
   parois), là où il reste de la matière à enlever, en laissant la
-  surépaisseur; les fonds plats de la pièce sont des niveaux exacts;
-  l'outil entre en rampe;
+  surépaisseur — en Z et, à part, sur les parois (XY); une rainure où
+  la fraise ne passe que sans surépaisseur XY est ébauchée sans elle
+  (sinon la finition la taillerait en pleine matière); les fonds plats
+  de la pièce sont des niveaux exacts; l'outil entre en rampe;
 - la REPRISE: une fraise plus petite ne passe que là où la précédente
   a laissé de la matière — les coins, les fentes étroites (la matière
   restante est connue: chaque étape est simulée, src/core/enlevement);
@@ -222,9 +224,7 @@ def proche(masque, rayon_cases: float) -> np.ndarray:
     """Les cases à `rayon_cases` au plus d'une case de `masque`: son disque
     dilaté."""
     if noyau.actif():
-        d = noyau.distance(~masque)
-        return np.zeros(masque.shape, dtype=bool) if d is None \
-            else d <= float(rayon_cases)
+        return noyau.proche(masque, rayon_cases)
     return dilater_disque(masque.astype(float), rayon_cases) > 0.5
 
 
@@ -425,37 +425,54 @@ def _morceaux(lignes, masque, grille: Grille, z):
 
 
 def _simplifier(pts, tolerance=TOLERANCE):
-    """Douglas-Peucker (shapely) d'une polyligne 2D ou 3D."""
+    """Douglas-Peucker d'une polyligne du plan."""
+    if len(pts) < 3:
+        return pts
+    if noyau.actif():
+        return noyau.simplifier(pts, tolerance)
     try:
         from shapely.geometry import LineString
-        if len(pts) < 3:
-            return pts
-        ls = LineString(pts).simplify(tolerance)
+        ls = LineString(pts).simplify(tolerance, preserve_topology=False)
         return np.asarray(ls.coords)
     except Exception:
         return pts
 
 
-def _anneaux(champ, masque, grille: Grille, niveaux):
+def _anneaux(champ, masque, grille: Grille, niveaux, tolerance=TOLERANCE):
     """Les courbes de niveau de `champ` aux `niveaux`, coupées au
-    masque: [polyligne (N, 2)] par niveau."""
+    masque et simplifiées: [polyligne (N, 2)] par niveau."""
+    if noyau.actif():
+        return noyau.anneaux(champ, masque, grille, niveaux, tolerance)
     import contourpy
     gen = contourpy.contour_generator(grille.xc, grille.yc, champ,
                                       line_type="Separate")
     sortie = []
     for niveau in niveaux:
         lignes = gen.lines(float(niveau))
-        sortie.append(_morceaux(lignes, masque, grille, None))
+        sortie.append([_simplifier(pts, tolerance) for pts in
+                       _morceaux(lignes, masque, grille, None)])
     return sortie
 
 
+def gonfler(H, surepaisseur_xy: float, pas: float) -> np.ndarray:
+    """La pièce épaissie de `surepaisseur_xy` sur ses côtés: la matière
+    qu'une ébauche laisse aux parois."""
+    s = float(surepaisseur_xy)
+    return H if s <= 0 else dilater_disque(H, s / pas + 0.5)
+
+
 def passes_niveaux(H, S, Zc, grille: Grille, etape: Dict, fond: float,
-                   progression=None) -> List[Dict]:
+                   progression=None, H_nue=None, Zc_nue=None) -> List[Dict]:
     """Les passes d'une étape « par niveaux ».
 
     H: la pièce; S: la matière qui reste (même grille); Zc: la cote
     mini du centre de l'outil (surépaisseur comprise). Rend
-    [{'z', 'points': (N, 2)}] dans l'ordre d'usinage."""
+    [{'z', 'points': (N, 2)}] dans l'ordre d'usinage.
+
+    Avec une surépaisseur XY, H et Zc la comprennent; `H_nue` et
+    `Zc_nue` sont les mêmes sans elle: là où l'outil ne passe que sans
+    surépaisseur (une rainure à peine plus large que lui), il passe
+    quand même — la passe porte 'etroite'."""
     from src.core import vcarve
     pas = grille.pas
     R = float(etape['forme']['rayon'])
@@ -476,13 +493,29 @@ def passes_niveaux(H, S, Zc, grille: Grille, etape: Dict, fond: float,
                      reverse=True)
     passes = []
     rayon_cases = R / pas
+    # la matière au-dessus de ce qu'on garde: la même à tous les niveaux
+    reste = S > H + s + EPS_MATIERE
+    reste_nu = None if H_nue is None else S > H_nue + s + EPS_MATIERE
+    # un coin d'équerre du trajet recule de √2 fois la surépaisseur: ce
+    # n'est pas une rainure
+    recul = 1.45 * float(etape.get('surepaisseur_xy', 0.0)) / pas + 2.0
     for n, z in enumerate(niveaux):
         vcarve.avancer(progression, n / max(1, len(niveaux)),
                        f"niveau Z {z:.2f}")
         accessible = Zc <= z + 1e-6
+        etroites = None
+        if Zc_nue is not None:
+            etroites = (Zc_nue <= z + 1e-6) & ~proche(accessible, recul)
+            if etroites.any():
+                accessible = accessible | etroites
+            else:
+                etroites = None
         if not accessible.any():
             continue
-        enlever = S > np.maximum(z, H + s) + EPS_MATIERE
+        au_dessus = S > z + EPS_MATIERE
+        enlever = au_dessus & reste
+        if etroites is not None:
+            enlever |= au_dessus & reste_nu & proche(etroites, rayon_cases)
         if not enlever.any():
             continue
         utile = accessible & proche(enlever, rayon_cases)
@@ -500,22 +533,25 @@ def passes_niveaux(H, S, Zc, grille: Grille, etape: Dict, fond: float,
             zone = np.pad(utile, 1)
             dist = distance_parois(zone)[1:-1, 1:-1]
             cotes = [max(cotes[0], min(lateral, R))]
-        dist = dist * pas
-        dmax = float(dist[utile].max())
+        dist *= pas
+        dmax = float(np.max(dist, where=utile, initial=0.0))
         if cotes[0] >= dmax:
             cotes = [max(0.95 * pas, dmax - 0.5 * pas)]
         while cotes[-1] + lateral < dmax:
             cotes.append(cotes[-1] + lateral)
         if dmax > cotes[-1] + 0.5 * pas:
             cotes.append(dmax - 0.5 * pas)
-        anneaux = _anneaux(dist, utile, grille, cotes)
+        anneaux = _anneaux(dist, utile, grille, cotes,
+                           float(etape.get('tolerance', TOLERANCE)))
         # du milieu vers les parois: la dernière passe longe la paroi
         for lignes in reversed(anneaux):
             for pts in lignes:
-                pts = _simplifier(pts, float(etape.get('tolerance',
-                                                       TOLERANCE)))
                 if len(pts) >= 2:
-                    passes.append({'z': float(z), 'points': pts})
+                    passe = {'z': float(z), 'points': pts}
+                    if etroites is not None and etroites[grille.indices(
+                            pts[:, 0], pts[:, 1])].any():
+                        passe['etroite'] = True
+                    passes.append(passe)
     return passes
 
 
@@ -651,7 +687,7 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
         z -= passe_z
     niveaux.append(round(fond + s, 4))
     reste = S > H + s + EPS_MATIERE
-    proche_reste = proche(reste, R / pas + 1)
+    proche_reste = proche(reste, R / pas + 1) & pres
     passes = []
     for n, z in enumerate(niveaux):
         vcarve.avancer(progression, n / max(1, len(niveaux)),
@@ -659,12 +695,13 @@ def passes_zconstant(H, S, Zc, grille: Grille, etape: Dict, fond: float,
         accessible = Zc <= z + 1e-6
         if not accessible.any() or accessible.all():
             continue
-        utile = accessible & pres & proche_reste
+        utile = accessible & proche_reste
         if not utile.any():
             continue
-        dist = distance_parois(accessible) * pas
-        for pts in _anneaux(dist, utile, grille, [0.95 * pas])[0]:
-            pts = _simplifier(pts, float(etape.get('tolerance', TOLERANCE)))
+        dist = distance_parois(accessible)
+        dist *= pas
+        for pts in _anneaux(dist, utile, grille, [0.95 * pas],
+                            float(etape.get('tolerance', TOLERANCE)))[0]:
             if len(pts) >= 2:
                 passes.append({'z': float(z), 'points': pts})
     return passes
@@ -860,10 +897,15 @@ def _trajet(texte: str):
 # ───────────────────────── la gamme ─────────────────────────
 
 def etape(nom, tool_id, forme, role, strategie, surepaisseur=0.0,
-          passe_z=1.0, pas_lateral=1.0, angle=0.0, nom_outil="") -> Dict:
+          passe_z=1.0, pas_lateral=1.0, angle=0.0, nom_outil="",
+          surepaisseur_xy=0.0) -> Dict:
+    """Une étape de la gamme. `surepaisseur`: la matière laissée en Z;
+    `surepaisseur_xy`: celle laissée sur les parois."""
     return {'nom': nom, 'outil': tool_id, 'nom_outil': nom_outil,
             'forme': dict(forme), 'role': role, 'strategie': strategie,
-            'surepaisseur': float(surepaisseur), 'passe_z': float(passe_z),
+            'surepaisseur': float(surepaisseur),
+            'surepaisseur_xy': float(surepaisseur_xy),
+            'passe_z': float(passe_z),
             'pas_lateral': float(pas_lateral), 'angle': float(angle)}
 
 
@@ -948,7 +990,7 @@ def proposer_gamme(modele, placement, bibliotheque,
         f"Ébauche: {t.name} — la plus grosse fraise qui entre dans les "
         f"poches" + (f" (≤ {plafond:.1f} mm)" if largeur_poche else "")
         + f" et descend à {prof:.2f} mm (L utile {lu:g}); passes de "
-        f"{ap:g} mm, prise {ae:g} mm, surépaisseur 0,3.")
+        f"{ap:g} mm, prise {ae:g} mm, surépaisseur 0,3 en Z.")
     r_outil = d / 2.0
     finition_outil = (tid, t, d)
     # la reprise: les coins plus serrés que la fraise d'ébauche
@@ -1019,6 +1061,17 @@ def proposer_gamme(modele, placement, bibliotheque,
             f"Finition: par niveaux à la {tf.name} — parois droites et "
             f"fonds plats: les fonds à leur cote exacte, les parois en "
             f"{'une passe' if passe >= prof else f'passes de {passe:g} mm'}.")
+    # la matière laissée aux parois: la même pour l'ébauche et la
+    # reprise (celle-ci ne repasse que dans les coins), mesurée à la
+    # fraise qui finit
+    d_fin = min(2 * float(e['forme'].get('rayon', 1.0)) for e in gamme
+                if e['role'] == 'finition')
+    sxy = round(min(0.2, 0.1 * d_fin), 2)
+    for e in gamme:
+        if e['role'] != 'finition':
+            e['surepaisseur_xy'] = sxy
+    pourquoi.append(f"Parois: {sxy:g} mm laissés par l'ébauche, enlevés "
+                    "par la finition.")
     return gamme, pourquoi
 
 
@@ -1106,7 +1159,8 @@ def calculer(modele, placement, gamme: Sequence[Dict], marge: float = None,
 
 
 def _marge(gamme) -> float:
-    return max([float(e['forme'].get('rayon', 1.0)) for e in gamme]
+    return max([float(e['forme'].get('rayon', 1.0))
+                + float(e.get('surepaisseur_xy', 0.0)) for e in gamme]
                + [1.0]) + 1.0
 
 
@@ -1127,7 +1181,6 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
     ne plonge pas dans le vide autour de la pièce retournée, mais finit
     un ressaut au ras d'une case déjà vide)."""
     from src.core import vcarve
-    Hm = H if obstacles is None else np.maximum(H, obstacles)
     brut = grille.brut(fond, 0.0)
     if S0 is not None:
         brut.h = np.array(S0, dtype=float)
@@ -1138,8 +1191,9 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
         sous = vcarve.sous_progression(progression, k / n, (k + 1) / n,
                                        f"{et['nom']} — ")
         vcarve.avancer(sous, 0.0, "position de l'outil")
-        Hs = Hm
-        Hp = Hm
+        sxy = float(et.get('surepaisseur_xy', 0.0))
+        Hx = gonfler(H, sxy, grille.pas)
+        bas = None
         if vide is not None:
             jeu_v = (0.5 if et['strategie'] == 'balayage' else 0.71) \
                 * grille.pas
@@ -1147,11 +1201,24 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
                 / grille.pas
             Q = np.where(np.isfinite(vide), vide, np.inf)
             bas = -dilater_disque(-Q, portee)
-            Hp = np.maximum(Hm, np.where(np.isfinite(bas), bas, -np.inf))
-            Hs = np.maximum(Hm, np.where(np.isfinite(vide), vide, -np.inf))
-        if et.get('plancher') is not None:
-            Hs = np.maximum(Hs, float(et['plancher']))
-            Hp = np.maximum(Hp, float(et['plancher']))
+            bas = np.where(np.isfinite(bas), bas, -np.inf)
+
+        def protegee(piece):
+            """(ce qui reste à garder, ce que l'outil évite) pour cette
+            carte de la pièce."""
+            garde = piece if obstacles is None \
+                else np.maximum(piece, obstacles)
+            evite = garde
+            if bas is not None:
+                evite = np.maximum(garde, bas)
+                garde = np.maximum(garde, np.where(np.isfinite(vide), vide,
+                                                   -np.inf))
+            if et.get('plancher') is not None:
+                garde = np.maximum(garde, float(et['plancher']))
+                evite = np.maximum(evite, float(et['plancher']))
+            return garde, evite
+
+        Hs, Hp = protegee(Hx)
         # un balayage passe au CENTRE des rangées en travers, et le
         # long de la passe sa cote se calcule à la demi-case
         Zb = None
@@ -1172,7 +1239,8 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
                                                              0.7), Zb)
             code, longueur = code_balayage(passes, nom, Zc, grille)
         elif et['strategie'] == 'zconstant':
-            passes = passes_zconstant(H if H_piece is None else H_piece,
+            passes = passes_zconstant(gonfler(H if H_piece is None
+                                              else H_piece, sxy, grille.pas),
                                       S0, Zc, grille, et, fond,
                                       vcarve.sous_progression(sous, 0.05,
                                                               0.7))
@@ -1180,9 +1248,14 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
                 passes, nom, S0, grille, "Finishing", Zc,
                 1.5 * float(et['forme'].get('rayon', 1.0)))
         else:
+            Hn = Zn = None
+            if sxy > 0:
+                Hn, Hpn = protegee(H)
+                Zn = centre_outil(Hpn, et['forme'], grille.pas,
+                                  float(et.get('surepaisseur', 0.0)))
             passes = passes_niveaux(Hs, S0, Zc, grille, et, fond,
                                     vcarve.sous_progression(sous, 0.05,
-                                                            0.7))
+                                                            0.7), Hn, Zn)
             code, longueur = code_niveaux(
                 passes, nom, S0, grille,
                 "Finishing" if et['role'] == 'finition' else "Roughing",
@@ -1193,7 +1266,8 @@ def calculer_carte(H, grille: Grille, fond: float, gamme: Sequence[Dict],
         brut.appliquer(trajet, {'': et['forme']}, None)
         brut.applique = 0
         sortie.append({'etape': et, 'nom_sequence': nom, 'code': code,
-                       'longueur': longueur, 'n_passes': len(passes)})
+                       'longueur': longueur, 'n_passes': len(passes),
+                       'etroites': any(p.get('etroite') for p in passes)})
     S = brut.h
     piece = H > fond + 1e-6
     ecart = S - H
@@ -1257,6 +1331,11 @@ def resume(resultat: Dict) -> str:
         if getattr(g, 'pas_demande', None):
             txt += (f" (demandé {g.pas_demande:g} mm: trop de cases pour "
                     "cette pièce)")
+    etroites = [e['etape']['nom'] for e in resultat.get('etapes', [])
+                if e.get('etroites')]
+    if etroites:
+        txt += (f" — {', '.join(etroites)}: rainures étroites passées "
+                "sans surépaisseur sur les parois")
     if c:
         txt += (f" — contrôle: {'aucune entaille' if not c['entailles'] else str(c['entailles']) + ' case(s) entaillée(s) (max ' + format(c['entaille_max'], '.3f') + ' mm)'}"
                 f", reste max {c['reste_max']:.2f} mm")
@@ -1315,6 +1394,8 @@ def rayons_libres(triangles, points, direction) -> np.ndarray:
         return np.ones(len(P), dtype=bool)
     diag = float(np.linalg.norm(np.ptp(T.reshape(-1, 3), axis=0))) or 1.0
     eps = diag * 1e-4
+    if noyau.actif():
+        return noyau.rayons_libres(T, P, d, 3 * eps)
     v0 = T[:, 0]
     e1, e2 = T[:, 1] - v0, T[:, 2] - v0
     h = np.cross(d, e2)
@@ -1334,29 +1415,36 @@ def rayons_libres(triangles, points, direction) -> np.ndarray:
     return libres
 
 
-def _echantillons(modele, info, n: int = 3, ecart: float = 0.0):
-    """Quelques points d'une face (centres de ses plus grands
-    triangles), écartés de `ecart` HORS de la matière (le côté se mesure
-    au lancer de rayon: le sens des triangles n'est pas fiable). Un
-    point posé sur la face même frôle ses voisines (un chanfrein au
-    haut d'une paroi) et se croit caché."""
+def _echantillons(modele, infos, n: int = 3, ecart: float = 0.0) -> list:
+    """Par face, quelques points (centres de ses plus grands triangles),
+    écartés de `ecart` HORS de la matière (le côté se mesure au lancer de
+    rayon: le sens des triangles n'est pas fiable). Un point posé sur la
+    face même frôle ses voisines (un chanfrein au haut d'une paroi) et se
+    croit caché."""
     T = np.asarray(modele.triangles, dtype=float)
-    idx = np.nonzero(np.asarray(modele.face_de) == info['index'])[0]
-    if not len(idx):
-        return np.zeros((0, 3))
-    aires = 0.5 * np.linalg.norm(np.cross(T[idx, 1] - T[idx, 0],
-                                          T[idx, 2] - T[idx, 0]), axis=1)
-    choisis = idx[np.argsort(-aires)][:n]
-    centres = T[choisis].mean(axis=1)
-    if ecart <= 0:
-        return centres
-    from src.io.vecteur.step3d import dans_la_matiere
-    nt = np.cross(T[choisis, 1] - T[choisis, 0],
-                  T[choisis, 2] - T[choisis, 0])
-    nt = nt / np.maximum(np.linalg.norm(nt, axis=1), 1e-12)[:, None]
-    dedans = dans_la_matiere(T, centres + ecart * nt)
-    nt[dedans] *= -1.0
-    return centres + ecart * nt
+    normales = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    aires = 0.5 * np.linalg.norm(normales, axis=1)
+    # les triangles de chaque face, sans relire la pièce pour chacune
+    face_de = np.asarray(modele.face_de)
+    ordre = np.argsort(face_de, kind='stable')
+    rangees = face_de[ordre]
+    choisis, fins = [], [0]
+    for info in infos:
+        a, b = np.searchsorted(rangees, [info['index'], info['index'] + 1])
+        idx = ordre[a:b]
+        choisis.append(idx[np.argsort(-aires[idx])][:n])
+        fins.append(fins[-1] + len(choisis[-1]))
+    if not fins[-1]:
+        return [np.zeros((0, 3)) for _ in infos]
+    tous = np.concatenate(choisis)
+    points = T[tous].mean(axis=1)
+    if ecart > 0:
+        from src.io.vecteur.step3d import dans_la_matiere
+        nt = normales[tous]
+        nt = nt / np.maximum(np.linalg.norm(nt, axis=1), 1e-12)[:, None]
+        nt[dans_la_matiere(T, points + ecart * nt)] *= -1.0
+        points = points + ecart * nt
+    return [points[a:b] for a, b in zip(fins, fins[1:])]
 
 
 def _normale_face(modele, info) -> np.ndarray:
@@ -1378,18 +1466,24 @@ def accessibilite(modele, placement=None) -> Dict:
     diag = float(np.linalg.norm(np.ptp(T.reshape(-1, 3), axis=0))) or 1.0
     eps = diag * 2e-4
     sortie, brutes = {}, []
+    a_voir = []                 # (face, sa normale)
     for info in faces:
         n = _normale_face(modele, info)
         # le dessous posé sur la table: le brut, rien à usiner
         if n is not None and n[2] < -0.99 and info['z_min'] <= bas + 1e-3:
             brutes.append(info['index'])
             continue
-        pts = _echantillons(modele, info, ecart=eps)
-        if not len(pts):
-            continue
-        dirs = []
-        for cle in ORDRE_DIRECTIONS:
-            d, _R, _l = DIRECTIONS[cle]
+        a_voir.append((info, n))
+    a_voir = [(info, n, pts) for (info, n), pts in zip(
+        a_voir, _echantillons(modele, [info for info, _n in a_voir],
+                              ecart=eps)) if len(pts)]
+    for info, _n, _pts in a_voir:
+        sortie[info['index']] = []
+    # tous les rayons d'une direction d'un coup
+    for cle in ORDRE_DIRECTIONS:
+        d, _R, _l = DIRECTIONS[cle]
+        possibles = []
+        for info, n, pts in a_voir:
             if n is not None and float(np.dot(n, d)) < -0.05:
                 continue            # la face se détourne de l'outil
             if info.get('genre') == 'cylindre':
@@ -1398,10 +1492,16 @@ def accessibilite(modele, placement=None) -> Dict:
                 # flanc d'un cylindre vertical, par le dessus/dessous)
                 if abs(float(np.dot(axe, d))) < 0.99:
                     continue
-            libres = rayons_libres(T, pts + d * eps, d)
-            if libres.mean() >= 0.75:
-                dirs.append(cle)
-        sortie[info['index']] = dirs
+            possibles.append((info['index'], pts))
+        if not possibles:
+            continue
+        libres = rayons_libres(
+            T, np.concatenate([p for _i, p in possibles]) + d * eps, d)
+        a = 0
+        for index, pts in possibles:
+            if libres[a:a + len(pts)].mean() >= 0.75:
+                sortie[index].append(cle)
+            a += len(pts)
     return {'faces': sortie, 'brute': brutes}
 
 
@@ -1942,7 +2042,7 @@ def calculer_phases(modele, placement, gammes: Dict[str, List[Dict]],
             s0 = dict(gamme[0])
             s0.update({'nom': "Surfaçage de la prise", 'role': 'ebauche',
                        'strategie': 'niveaux', 'surepaisseur': 0.0,
-                       'plancher': plancher})
+                       'surepaisseur_xy': 0.0, 'plancher': plancher})
             etapes = [s0] + gamme
         res = calculer_carte(H, g, fond, etapes, S0, sous,
                              prefixe=_prefixe(prefixes, rang),
