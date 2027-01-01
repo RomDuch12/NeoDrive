@@ -169,8 +169,8 @@ def parse_sequences(content: str) -> Dict[str, Dict]:
 
 def _lire_sequences(filepath: str) -> Dict[str, Dict]:
     try:
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
-            contenu = f.read()
+        from src.core.fichiers_surs import lire_programme
+        contenu = lire_programme(filepath)
     except (OSError, ValueError):
         return {}
     if '$$$' not in contenu:
@@ -215,8 +215,8 @@ def analyze_simpl_file(filepath: str,
         return resultat
 
     try:
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
-            content = f.read()
+        from src.core.fichiers_surs import lire_programme
+        content = lire_programme(filepath)
     except (OSError, ValueError):
         return None
 

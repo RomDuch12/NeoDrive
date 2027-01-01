@@ -12,8 +12,9 @@ chaque cylindre est comparé:
   leur carte de hauteurs (le dessus vu d'en haut) dilatée au rayon du
   cylindre dit, en une lecture, la plus haute matière sous lui;
 - à la MATIÈRE du brut telle qu'elle est À CE MOMENT (enlevement.Brut
-  appliqué au fil du parcours): un écrou qui descend dans une poche
-  étroite touche ses parois.
+  appliqué point par point, en Rust quand le noyau est là): un écrou qui
+  descend dans une poche étroite touche ses parois, pas ce que l'outil
+  vient d'enlever.
 
 Un contact au-delà de la tolérance est une collision; les sommets
 consécutifs d'un même contact font UN événement (le premier sommet, la
@@ -28,8 +29,11 @@ import numpy as np
 
 #: en dessous (mm), un effleurement n'est pas une collision
 TOLERANCE = 0.05
-#: les sommets traités d'un coup pour la matière
-PAQUET = 1500
+#: les sommets traités d'un coup pour la matière: entre deux, la barre
+#: d'état avance et Annuler agit
+PAQUET = 500
+#: ce que dure un paquet, à peu près (s)
+DUREE_PAQUET = 0.05
 #: au plus ce nombre de points vérifiés le long du parcours (au-delà, le
 #: pas entre deux points s'allonge)
 POINTS_MAX = 2_000_000
@@ -44,6 +48,13 @@ def _grille(xs, ys, marge: float, pas: float = None):
     return Grille(x0, x1, y0, y1, pas=pas)
 
 
+def _pas_borne(longueur, pas: float) -> float:
+    """`pas`, allongé s'il ferait plus de POINTS_MAX points."""
+    pas = max(float(pas), 1e-6)
+    total = np.maximum(1.0, np.ceil(longueur / pas - 1e-9)).sum()
+    return pas * total / POINTS_MAX if total > POINTS_MAX else pas
+
+
 def _points_du_parcours(xs, ys, zs, pas: float):
     """Le parcours point par point: ses sommets, et sur chaque segment
     plus long que `pas` (en XY) des points intermédiaires espacés d'au
@@ -52,14 +63,9 @@ def _points_du_parcours(xs, ys, zs, pas: float):
     parcours, le dernier de chaque segment est son sommet."""
     n = len(xs)
     longueur = np.hypot(np.diff(xs), np.diff(ys))
-    pas = max(float(pas), 1e-6)
+    pas = _pas_borne(longueur, pas)
     morceaux = np.maximum(1, np.ceil(longueur / pas - 1e-9)).astype(np.int64)
     total = int(morceaux.sum())
-    if total > POINTS_MAX:
-        pas *= total / POINTS_MAX
-        morceaux = np.maximum(1, np.ceil(longueur / pas - 1e-9)
-                              ).astype(np.int64)
-        total = int(morceaux.sum())
     segment = np.repeat(np.arange(n - 1), morceaux)
     rang = np.arange(total) - np.repeat(np.cumsum(morceaux) - morceaux,
                                         morceaux) + 1
@@ -81,6 +87,104 @@ def _disque(rayon_cases: float) -> Tuple[np.ndarray, np.ndarray]:
     dj, di = np.mgrid[-r:r + 1, -r:r + 1]
     garde = dj * dj + di * di <= rayon_cases * rayon_cases + 1e-9
     return dj[garde], di[garde]
+
+
+def _matiere_python(b, x, y, z, coupe, formes, depasse, cylindres,
+                    pas: float, tolerance: float, premier: bool):
+    """Le parcours point par point: l'outil enlève la matière jusqu'au
+    point, PUIS chaque cylindre de la broche est comparé à ce qu'il reste
+    sous lui — ni la matière déjà partie (une fausse alerte), ni celle qui
+    ne l'est pas encore. Rend (n, cylindres, 4): la pénétration la plus
+    forte de chaque sommet (0: aucune) et le point du premier contact.
+    `formes`: l'outil de chaque sommet. (`noyau.broche` en Rust)"""
+    n = len(x)
+    contacts = np.zeros((n, len(cylindres), 4))
+    disques = [_disque(r / b.pas) for r, _z in cylindres]
+    plus_bas = min(z0 for _r, z0 in cylindres)
+    plafond = b.z_haut - tolerance
+
+    def verifier_point(i, px, py, pz):
+        ci = math.floor((px - b.x0) / b.pas)
+        cj = math.floor((py - b.y0) / b.pas)
+        for k, ((_r, z0), (dj, di)) in enumerate(zip(cylindres, disques)):
+            bas = pz + depasse[i] + z0
+            if not bas < plafond:
+                continue
+            J, I = cj + dj, ci + di
+            dans = (J >= 0) & (J < b.ny) & (I >= 0) & (I < b.nx)
+            if not dans.any():
+                continue
+            haut = float(b.h[J[dans], I[dans]].max())
+            if haut > bas + tolerance:
+                c = contacts[i, k]
+                if c[0] == 0.0:
+                    c[1:] = px, py, pz
+                c[0] = max(c[0], haut - bas)
+
+    if premier:
+        verifier_point(0, x[0], y[0], z[0])
+    for i in range(1, n):
+        x0, y0, z0 = float(x[i - 1]), float(y[i - 1]), float(z[i - 1])
+        x1, y1, z1 = float(x[i]), float(y[i]), float(z[i])
+        if not min(z0, z1) + depasse[i] + plus_bas < plafond:
+            # la broche reste au-dessus du brut: rien à regarder
+            if coupe[i]:
+                b.passer(x0, y0, z0, x1, y1, z1, formes[i])
+            continue
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        morceaux = max(1, math.ceil(math.hypot(dx, dy) / pas - 1e-9))
+        avant = (x0, y0, z0)
+        for q in range(1, morceaux + 1):
+            f = q / morceaux
+            p = ((x1, y1, z1) if q == morceaux
+                 else (x0 + f * dx, y0 + f * dy, z0 + f * dz))
+            if coupe[i]:
+                b.passer(*avant, *p, formes[i])
+            verifier_point(i, *p)
+            avant = p
+    return contacts
+
+
+def _contacts_matiere(b, res, xs, ys, zs, dep, outils, pile, formes,
+                      pas: float, progression) -> List[Tuple]:
+    """Les contacts de la broche avec la matière du brut `b` (modifié):
+    [(sommet, composant, obstacle, pénétration, x, y, z)]."""
+    from src.core import noyau, sim3d
+    from src.core.vcarve import avancer
+    n = len(xs)
+    coupe = np.asarray(res.get('k'), dtype=int) == sim3d.COUPE
+    defaut = {'forme': 'plate', 'rayon': 1.0}
+    cylindres = np.array([(r, z0) for _c, r, z0, _z1 in pile], dtype=float)
+    pas = _pas_borne(np.hypot(np.diff(xs), np.diff(ys)), pas)
+    noms = list(dict.fromkeys(outils))
+    natifs = [noyau.outil(formes.get(o) or defaut, max(1e-3, float(
+        (formes.get(o) or defaut).get('rayon', 1.0)))) for o in noms]
+    natif = noyau.actif() and None not in natifs
+    rangs = np.asarray(sim3d.codes_outils(outils)) if natif else None
+    contacts, a, lot = [], 0, PAQUET
+    while a < n - 1:
+        fin = min(n, a + 1 + lot)
+        avancer(progression, 0.3 + 0.7 * a / n, f"matière: sommet {a}/{n}")
+        t = time.perf_counter()
+        q = slice(a, fin)
+        communs = (dep[q], cylindres, pas, TOLERANCE, a == 0)
+        if natif:
+            c = noyau.broche(b, xs[q], ys[q], zs[q], coupe[q], rangs[q],
+                             natifs, *communs)
+        else:
+            c = _matiere_python(b, xs[q], ys[q], zs[q], coupe[q],
+                                [formes.get(o) or defaut for o in outils[q]],
+                                *communs)
+        for i, k in zip(*np.nonzero(c[:, :, 0])):
+            contacts.append((a + int(i), pile[k][0], "matière du brut",
+                             *(float(v) for v in c[i, k])))
+        a = fin - 1
+        t = time.perf_counter() - t
+        if t < DUREE_PAQUET / 2:
+            lot *= 2
+        elif t > DUREE_PAQUET * 2:
+            lot = max(20, lot // 2)
+    return contacts
 
 
 def hors_courses(res: Dict, machine: Dict) -> List[Dict]:
@@ -168,50 +272,13 @@ def verifier(res: Dict, depassements: Dict[str, float], machine: Dict,
             avancer(progression, 0.3 * (k + 1) / len(fixes),
                     f"obstacles fixes ({nom})")
 
-    # 2. la matière, telle qu'elle est quand l'outil passe
+    # 2. la matière, telle qu'elle est quand la broche passe
     if brut is not None:
         b = brut.copie()
         b.remettre()
-        pas = b.pas
-        disques = {r: _disque(r / pas) for _c, r, _a, _b in pile}
-        px, py, pz, ps = _points_du_parcours(xs, ys, zs,
-                                             max(pas, r_min / 4.0))
-        for depart in range(1, n, PAQUET):
-            fin = min(n, depart + PAQUET)
-            avancer(progression, 0.3 + 0.7 * depart / n,
-                    f"matière: sommet {depart}/{n}")
-            # les points des segments qui arrivent aux sommets du paquet,
-            # par tranches (la mémoire reste bornée)
-            a_pt = int(np.searchsorted(ps, depart, side='left'))
-            b_pt = int(np.searchsorted(ps, fin, side='left'))
-            for a in range(a_pt, b_pt, PAQUET):
-                tranche = slice(a, min(b_pt, a + PAQUET))
-                tx, ty, tz, ts = (px[tranche], py[tranche], pz[tranche],
-                                  ps[tranche])
-                for composant, r, z0, _z1 in pile:
-                    bas = tz + dep[ts] + z0
-                    # seuls les points où ce cylindre descend sous le
-                    # dessus du brut peuvent toucher la matière
-                    dedans = np.nonzero(bas < b.z_haut - TOLERANCE)[0]
-                    if not len(dedans):
-                        continue
-                    dj, di = disques[r]
-                    ii = ((tx[dedans] - b.x0) / pas).astype(int)
-                    jj = ((ty[dedans] - b.y0) / pas).astype(int)
-                    J = jj[:, None] + dj[None, :]
-                    I = ii[:, None] + di[None, :]
-                    hors = (J < 0) | (J >= b.ny) | (I < 0) | (I >= b.nx)
-                    Hm = np.where(hors, -1e9,
-                                  b.h[np.clip(J, 0, b.ny - 1),
-                                      np.clip(I, 0, b.nx - 1)])
-                    pen = Hm.max(axis=1) - bas[dedans]
-                    for k in np.nonzero(pen > TOLERANCE)[0]:
-                        q = int(dedans[k])
-                        contacts.append((int(ts[q]), composant,
-                                         "matière du brut", float(pen[k]),
-                                         float(tx[q]), float(ty[q]),
-                                         float(tz[q])))
-            b.appliquer(res, formes or {}, fin)
+        contacts += _contacts_matiere(b, res, xs, ys, zs, dep, outils, pile,
+                                      formes or {}, max(b.pas, r_min / 4.0),
+                                      progression)
     avancer(progression, 1.0, "fini")
 
     # 3. les événements: un contact continu = un événement

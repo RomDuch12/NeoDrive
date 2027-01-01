@@ -105,9 +105,9 @@ def parse_tool_usages(content: str) -> List[Dict]:
     current = None
     program = ""
     # (une séquence $$$ ne porte ni « Tool … » ni « program »)
-    for lineno, raw in enumerate(
-            sans_sequences(content, 'Tool ', 'Tool\t', 'program'
-                           ).split('\n'), start=1):
+    lignes = sans_sequences(content, 'Tool ', 'Tool\t', 'program'
+                            ).split('\n')
+    for lineno, raw in enumerate(lignes, start=1):
         stripped = raw.strip()
         pm = _PROG_RE.match(raw)
         if pm:
@@ -156,9 +156,10 @@ def parse_tool_usages(content: str) -> List[Dict]:
             current['rpm_kw'] = 'Rpm'
             continue
         if 'SetFeedTechnology' in stripped and not current['feeds']:
-            current['feeds'] = {
-                k: v for k, v in _FEED_RE.findall(stripped)
-                if k != 'SetFeedTechnology'}
+            lu = sb.lire_avances(lignes, lineno - 1, len(lignes))
+            if lu is not None:
+                current['feeds'] = {k: v for k, v in lu[1].items()
+                                    if _FEED_RE.fullmatch(f"{k}={v}")}
     return usages
 
 
@@ -204,9 +205,8 @@ def scan_file(path: str, use_cache: bool = True) -> Dict:
     if use_cache and cached and cached[0] == mtime:
         return _avec_machine(cached[1])
     try:
-        with open(path, 'r', encoding='utf-8-sig',
-                  errors='replace') as f:
-            content = f.read()
+        from src.core.fichiers_surs import lire_programme
+        content = lire_programme(path)
     except OSError as exc:
         return {'path': path, 'filename': os.path.basename(path),
                 'error': str(exc), 'tools': [], 'programs': [],
@@ -495,17 +495,22 @@ def set_all_feeds(code: str, feeds: Dict[str, int], article: str = "",
     for start, end in _tool_scopes(lines, article, name):
         found = False
         for i in range(start + 1, end):
-            stripped = lines[i].strip()
-            if stripped.startswith('#') \
-                    or 'SetFeedTechnology' not in stripped:
+            lu = sb.lire_avances(lines, i, end)
+            if lu is None:
                 continue
-            existing = {k: v for k, v in _FEED_RE.findall(stripped)
-                        if k != 'SetFeedTechnology'}
-            existing.update({k: str(v)
-                             for k, v in parts_given.items()})
+            avances = {**lu[1], **{k: str(v)
+                                   for k, v in parts_given.items()}}
+            ordre = [k for k in FEED_ORDER if k in avances]
+            ordre += [k for k in avances if k not in FEED_ORDER]
+            note = lines[i][sb._commentaire(lines[i]):].strip()
             indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            lines[i] = (f"{indent}SetFeedTechnology "
-                        f"({format_feeds(existing)})")
+            # (autant de lignes qu'avant: les portées suivantes, déjà
+            # relevées, ne bougent pas — les vides partent à la fin)
+            lines[i:lu[0]] = [
+                f"{indent}SetFeedTechnology ("
+                + " ".join(f"{k}={avances[k]}" for k in ordre) + ")"
+                + (f"    {note}" if note else "")
+            ] + [None] * (lu[0] - i - 1)
             count += 1
             found = True
             break
@@ -518,7 +523,7 @@ def set_all_feeds(code: str, feeds: Dict[str, int], article: str = "",
         lines.insert(pos + offset,
                      f"{indent}SetFeedTechnology ({parts})")
         count += 1
-    return "\n".join(lines), count
+    return "\n".join(ln for ln in lines if ln is not None), count
 
 
 def set_or_add_header(code: str, field: str,
@@ -675,9 +680,8 @@ def apply_to_files(paths: Sequence[str], changes: Dict,
         entry = {'path': path, 'filename': os.path.basename(path),
                  'done': [], 'error': None}
         try:
-            with open(path, 'r', encoding='utf-8-sig',
-                      errors='replace') as f:
-                code = f.read()
+            from src.core.fichiers_surs import lire_programme
+            code = lire_programme(path)
         except OSError as exc:
             entry['error'] = str(exc)
             report.append(entry)

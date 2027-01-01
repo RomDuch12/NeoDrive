@@ -23,7 +23,7 @@ from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_void
 import numpy as np
 
 #: la version de l'interface: celle de noyau/src/lib.rs
-ABI = 2
+ABI = 3
 NOM = 'neodrive_noyau.dll'
 
 #: les genres d'outil (noyau/src/matiere.rs) — « filet » coupe comme une plate
@@ -44,6 +44,11 @@ class Brut(Structure):
                 ('y0', c_double), ('pas', c_double), ('z_bas', c_double),
                 ('z_haut', c_double), ('court2', c_double),
                 ('phases', c_int64), ('rayon_fin', c_int64)]
+
+
+class Suivi(Structure):
+    _fields_ = [('pas', c_double), ('tolerance', c_double),
+                ('premier', c_int64), ('n_cylindres', c_int64)]
 
 
 class Etat(Structure):
@@ -84,6 +89,8 @@ _V, _N, _D = c_void_p, c_int64, c_double
 _SIGNATURES = {
     'nd_enlever': [_V, POINTER(Brut), _V, _V, _N, _V, _V, _V, _V, _V, _N,
                    POINTER(Outil)],
+    'nd_broche': [_V, POINTER(Brut), _V, _V, _N, _V, _V, _V, _V, _V, _N,
+                  POINTER(Outil), _V, POINTER(Suivi), _V, _V],
     'nd_carte_piece': [_V, _N, _N, _N, _D, _D, _D, _V, _V, _D, _V],
     'nd_dilater': [_V, _N, _N, _V, _N, _V, _N],
     'nd_distance': [_V, _N, _N, _V],
@@ -244,21 +251,44 @@ def enlever(brut, x, y, z, coupe_, rangs, outils) -> None:
     """Passe les outils le long des sommets: le segment (i - 1, i) si
     `coupe_[i]`, avec `outils[rangs[i]]`, sur la carte de `brut`
     (enlevement.Brut)."""
+    n, h, b, *t, table = _matiere(brut, x, y, z, coupe_, rangs, outils)
+    _verifier(_lib().nd_enlever(
+        h.ctypes.data, byref(b), t[0].ctypes.data, t[1].ctypes.data, n,
+        *(a.ctypes.data for a in t[2:]), len(outils), table),
+        "enlèvement de matière")
+
+
+def _matiere(brut, x, y, z, coupe_, rangs, outils):
     n = len(x)
     ny, nx = brut.h.shape
     h = _ecrit(brut.h, np.float64, (ny, nx))
     b = Brut(ny, nx, brut.x0, brut.y0, brut.pas, brut.z_bas, brut.z_haut,
              (brut.SEGMENT_COURT * brut.pas) ** 2, brut.PHASES,
              brut.RAYON_TAMPON_FIN)
-    xc, yc = _lu(brut.xc, np.float64, (nx,)), _lu(brut.yc, np.float64, (ny,))
-    x, y, z = (_lu(a, np.float64, (n,)) for a in (x, y, z))
-    coupe_ = _lu(coupe_, np.uint8, (n,))
-    rangs = _lu(rangs, np.int32, (n,))
-    table = (Outil * max(1, len(outils)))(*outils)
-    _verifier(_lib().nd_enlever(
-        h.ctypes.data, byref(b), xc.ctypes.data, yc.ctypes.data, n,
-        x.ctypes.data, y.ctypes.data, z.ctypes.data, coupe_.ctypes.data,
-        rangs.ctypes.data, len(outils), table), "enlèvement de matière")
+    return (n, h, b, _lu(brut.xc, np.float64, (nx,)),
+            _lu(brut.yc, np.float64, (ny,)),
+            *(_lu(a, np.float64, (n,)) for a in (x, y, z)),
+            _lu(coupe_, np.uint8, (n,)), _lu(rangs, np.int32, (n,)),
+            (Outil * max(1, len(outils)))(*outils))
+
+
+def broche(brut, x, y, z, coupe_, rangs, outils, depasse, cylindres,
+           pas: float, tolerance: float, premier: bool) -> np.ndarray:
+    """`enlever`, la broche vérifiée en chemin: (n, cylindres, 4), la
+    pénétration la plus forte de chaque sommet (0: aucune) et le point (x,
+    y, z) du premier contact (collisions._matiere_python)."""
+    n, h, b, *t, table = _matiere(brut, x, y, z, coupe_, rangs, outils)
+    cylindres = _lu(cylindres, np.float64, (len(cylindres), 2))
+    depasse = _lu(depasse, np.float64, (n,))
+    contacts = np.zeros((n, len(cylindres), 4))
+    suivi = Suivi(float(pas), float(tolerance), int(bool(premier)),
+                  len(cylindres))
+    _verifier(_lib().nd_broche(
+        h.ctypes.data, byref(b), t[0].ctypes.data, t[1].ctypes.data, n,
+        *(a.ctypes.data for a in t[2:]), len(outils), table,
+        depasse.ctypes.data, byref(suivi), cylindres.ctypes.data,
+        contacts.ctypes.data), "collisions de la broche")
+    return contacts
 
 
 # ───────────────────────── les cartes ─────────────────────────

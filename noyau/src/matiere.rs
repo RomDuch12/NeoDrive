@@ -355,6 +355,87 @@ fn passer_court(bande: &mut Bande, b: &Brut, s: &Segment, t: &Tampons) {
     }
 }
 
+/// Des segments à passer dans l'ordre, d'un coup (réparti entre les fils).
+pub struct Lot<'a> {
+    b: &'a Brut,
+    xc: &'a [f64],
+    yc: &'a [f64],
+    outils: &'a [Outil],
+    tampons: Vec<Option<Arc<Tampons>>>,
+    segments: Vec<Segment>,
+    travail: f64,
+}
+
+impl<'a> Lot<'a> {
+    pub fn neuf(b: &'a Brut, xc: &'a [f64], yc: &'a [f64], outils: &'a [Outil])
+                -> Lot<'a> {
+        let tampons = outils
+            .iter()
+            .map(|o| (o.rayon / b.pas <= RAYON_TAMPON_MAX).then(|| tampons_de(o, b)))
+            .collect();
+        Lot { b, xc, yc, outils, tampons, segments: Vec::new(), travail: 0.0 }
+    }
+
+    pub fn ajouter(&mut self, de: (f64, f64, f64), a: (f64, f64, f64), outil: u32) {
+        let b = self.b;
+        let ((x0, y0, z0), (x1, y1, z1)) = (de, a);
+        if z1 >= b.z_haut && z0 >= b.z_haut {
+            return;
+        }
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let l2 = dx * dx + dy * dy;
+        if !(l2.is_finite() && x0.is_finite() && y0.is_finite()
+            && z0.is_finite() && z1.is_finite())
+        {
+            return;
+        }
+        let r = self.outils[outil as usize].rayon;
+        // (deux cases de plus: le tampon déborde de l'outil)
+        let ja = ((y0.min(y1) - r - b.y0) / b.pas).floor() - 2.0;
+        let jb = ((y0.max(y1) + r - b.y0) / b.pas).ceil() + 3.0;
+        let ja = ja.clamp(0.0, b.ny as f64);
+        let jb = jb.clamp(0.0, b.ny as f64);
+        if ja >= jb {
+            return;
+        }
+        let large = 2.0 * r / b.pas + 1.0;
+        self.travail += 20.0 + large * (large + l2.sqrt() / b.pas);
+        self.segments.push(Segment {
+            x0, y0, z0, x1, z1, dx, dy, l2,
+            outil,
+            ja: ja as i32,
+            jb: jb as i32,
+        });
+    }
+
+    /// Enlève la matière des segments ajoutés, et repart de rien.
+    pub fn passer(&mut self, h: &mut [f64]) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let nx = self.b.nx as usize;
+        let fils = fils::combien(self.travail.min(1e15) as usize);
+        fils::par_bandes(h, nx, fils, |ja, lignes| {
+            let jb = ja + lignes.len() / nx;
+            let mut bande = Bande { h: lignes, ja, jb };
+            for s in &self.segments {
+                if s.jb as usize <= ja || s.ja as usize >= jb {
+                    continue;
+                }
+                let o = &self.outils[s.outil as usize];
+                match &self.tampons[s.outil as usize] {
+                    Some(t) if s.l2 <= self.b.court2 && o.genre != TSLOT => {
+                        passer_court(&mut bande, self.b, s, t)
+                    }
+                    _ => passer_long(&mut bande, self.b, self.xc, self.yc, s, o),
+                }
+            }
+        });
+        self.segments.clear();
+        self.travail = 0.0;
+    }
+}
+
 // ── l'appel ────────────────────────────────────────────────────────────
 
 /// Passe l'outil le long des sommets 0..n: le segment (i-1, i) coupe si
@@ -390,66 +471,14 @@ pub unsafe extern "C" fn nd_enlever(
         {
             return ARGUMENTS;
         }
-        let mut segments = Vec::with_capacity(n);
-        let mut travail = 0.0f64;
+        let mut lot = Lot::neuf(b, xc, yc, outils);
         for i in 1..n {
-            if coupe[i] == 0 {
-                continue;
+            if coupe[i] != 0 {
+                lot.ajouter((xs[i - 1], ys[i - 1], zs[i - 1]),
+                            (xs[i], ys[i], zs[i]), outil[i] as u32);
             }
-            let (x0, y0, z0) = (xs[i - 1], ys[i - 1], zs[i - 1]);
-            let (x1, y1, z1) = (xs[i], ys[i], zs[i]);
-            if z1 >= b.z_haut && z0 >= b.z_haut {
-                continue;
-            }
-            let (dx, dy) = (x1 - x0, y1 - y0);
-            let l2 = dx * dx + dy * dy;
-            if !(l2.is_finite() && x0.is_finite() && y0.is_finite()
-                && z0.is_finite() && z1.is_finite())
-            {
-                continue;
-            }
-            let r = outils[outil[i] as usize].rayon;
-            // (deux cases de plus: le tampon déborde de l'outil)
-            let ja = ((y0.min(y1) - r - b.y0) / b.pas).floor() - 2.0;
-            let jb = ((y0.max(y1) + r - b.y0) / b.pas).ceil() + 3.0;
-            let ja = ja.clamp(0.0, ny as f64);
-            let jb = jb.clamp(0.0, ny as f64);
-            if ja >= jb {
-                continue;
-            }
-            let large = 2.0 * r / b.pas + 1.0;
-            travail += 20.0 + large * (large + l2.sqrt() / b.pas);
-            segments.push(Segment {
-                x0, y0, z0, x1, z1, dx, dy, l2,
-                outil: outil[i] as u32,
-                ja: ja as i32,
-                jb: jb as i32,
-            });
         }
-        if segments.is_empty() {
-            return FAIT;
-        }
-        let tampons: Vec<Option<Arc<Tampons>>> = outils
-            .iter()
-            .map(|o| (o.rayon / b.pas <= RAYON_TAMPON_MAX).then(|| tampons_de(o, b)))
-            .collect();
-        let fils = fils::combien(travail.min(1e15) as usize);
-        fils::par_bandes(h, nx, fils, |ja, lignes| {
-            let jb = ja + lignes.len() / nx;
-            let mut bande = Bande { h: lignes, ja, jb };
-            for s in &segments {
-                if s.jb as usize <= ja || s.ja as usize >= jb {
-                    continue;
-                }
-                let o = &outils[s.outil as usize];
-                match &tampons[s.outil as usize] {
-                    Some(t) if s.l2 <= b.court2 && o.genre != TSLOT => {
-                        passer_court(&mut bande, b, s, t)
-                    }
-                    _ => passer_long(&mut bande, b, xc, yc, s, o),
-                }
-            }
-        });
+        lot.passer(h);
         FAIT
     })
 }

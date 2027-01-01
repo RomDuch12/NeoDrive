@@ -183,11 +183,11 @@ class BlocSimpl(AbstractOperation):
         d_off = float(params.get('depth_offset', 0.0) or 0.0)
         if d_scale != 1.0 or d_off != 0.0:
             code, _ = sb.adjust_depths(code, offset=d_off,
-                                       scale=d_scale, program=name)
+                                       scale=d_scale, program=new_name)
         i_scale = float(params.get('infeed_scale', 1.0) or 1.0)
         if i_scale != 1.0:
             code, _ = sb.adjust_depths(code, scale=i_scale,
-                                       program=name,
+                                       program=new_name,
                                        keys=("infeedZ",))
         code, _ = sb.rename_sequence(code, *cls._noms_de_sequence(params))
         return code

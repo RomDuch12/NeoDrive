@@ -692,9 +692,8 @@ class ToolLibrary:
         outils inconnus sont ajoutés. Retourne un compte-rendu
         {'updated': [...], 'added': [...]}."""
         from src.io.simpl_analyzer import parse_tool_descriptions
-        with open(filepath, 'r', encoding='utf-8-sig',
-                  errors='replace') as f:
-            descs = parse_tool_descriptions(f.read())
+        from src.core.fichiers_surs import lire_programme
+        descs = parse_tool_descriptions(lire_programme(filepath))
         report = {'updated': [], 'added': []}
         for name, info in descs.items():
             article = (info.get('article') or '').strip()

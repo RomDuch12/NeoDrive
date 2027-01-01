@@ -536,8 +536,8 @@ def controler_fichiers(chemins, progression=None) -> List[tuple]:
         avancer(progression, k / max(1, len(chemins)),
                 f"{os.path.basename(chemin)} ({k + 1}/{len(chemins)})")
         try:
-            with open(chemin, encoding='utf-8-sig', errors='replace') as f:
-                code = f.read()
+            from src.core.fichiers_surs import lire_programme
+            code = lire_programme(chemin)
         except (OSError, ValueError):
             sortie.append((chemin, None))
             continue

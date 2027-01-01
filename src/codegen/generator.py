@@ -792,8 +792,14 @@ class SimPlGenerator:
         def _cap_rpm(m):
             return m.group(1) + str(min(int(m.group(2)), rpm_limit))
 
+        # (« finishing=6000.5 », « finishing = 6000 » aussi)
+        avance_re = re.compile(
+            r'\b((?:finishing|approach|plunge|ramp|roughing)\s*=\s*)'
+            r'(\d+(?:\.\d*)?)')
+
         def _cap_feed(m):
-            return m.group(1) + str(min(int(m.group(2)), feed_limit))
+            return (m.group(1) + str(feed_limit)
+                    if float(m.group(2)) > feed_limit else m.group(0))
 
         # (les séquences de la fin n'ont ni régime ni avance: on n'en relit
         # pas les centaines de milliers de lignes)
@@ -813,9 +819,7 @@ class SimPlGenerator:
             stripped = ln.lstrip()
             if feed_limit > 0 and feed_ouvert:
                 if not stripped.startswith("#"):
-                    ln = re.sub(
-                        r'\b((?:finishing|approach|plunge|ramp|roughing)='
-                        r')(\d+)(?!\.)', _cap_feed, ln)
+                    ln = avance_re.sub(_cap_feed, ln)
                 if ")" in ln:
                     feed_ouvert = False
                 out.append(ln)
@@ -833,10 +837,7 @@ class SimPlGenerator:
                 # la limite machine
                 ln = re.sub(r'(\bnewRpm\s*=?\s*)(\d+)', _cap_rpm, ln)
             if feed_limit > 0 and "SetFeedTechnology" in ln:
-                ln = re.sub(
-                    r'\b((?:finishing|approach|plunge|ramp|roughing)=)'
-                    r'(\d+)(?!\.)',
-                    _cap_feed, ln)
+                ln = avance_re.sub(_cap_feed, ln)
             out.append(ln)
         return "\n".join(out)
 

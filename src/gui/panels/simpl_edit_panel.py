@@ -796,9 +796,8 @@ class SimplEditPanel(QWidget):
     def load_file(self, filepath: str):
         """Affiche un .SimPl dans l'onglet Code."""
         try:
-            with open(filepath, 'r', encoding='utf-8',
-                      errors='replace') as f:
-                code = f.read()
+            from src.core.fichiers_surs import lire_programme
+            code = lire_programme(filepath)
         except OSError as e:
             QMessageBox.warning(
                 self, "Édition SimPl",

@@ -97,6 +97,26 @@ def ecrire_json_sur(chemin: str, donnees: Any, garder_bak: bool = False,
         raise
 
 
+def lire_programme(chemin: str) -> str:
+    """Le texte d'un .SimPl, quel que soit son encodage: UTF-8 (avec ou
+    sans marque), UTF-16, sinon l'ANSI de Windows (vieux éditeurs, FAO).
+
+    Lu d'office en UTF-8, un « Perçage Ø6 » en ANSI devenait « Per?age
+    ?6 » — et le réglage suivant l'enregistrait ainsi, pour de bon."""
+    with open(chemin, 'rb') as f:
+        brut = f.read()
+    if brut[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        texte = brut.decode('utf-16', errors='replace')
+    else:
+        try:
+            texte = brut.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            texte = brut.decode('cp1252', errors='replace')
+    if '\r' in texte:
+        texte = texte.replace('\r\n', '\n').replace('\r', '\n')
+    return texte
+
+
 def ecrire_texte_sur(chemin: str, texte: str, garder_bak: bool = False,
                      encoding: str = 'utf-8') -> None:
     """Écrit un texte (un .SimPl…) sans jamais laisser un fichier à

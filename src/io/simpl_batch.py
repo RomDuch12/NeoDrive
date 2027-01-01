@@ -15,6 +15,62 @@ from src.core.sim_cycles import sans_sequences
 _HISTORY_HEADER = "# --- Historique NeoDrive ---"
 
 
+_AVANCE_RE = re.compile(r'(\w+)\s*=\s*("[^"]*"|[^\s,()#"]+)')
+
+
+def _commentaire(ligne: str) -> int:
+    """Où commence le commentaire de la ligne (hors guillemets); sa
+    longueur s'il n'y en a pas."""
+    dedans = False
+    for i, c in enumerate(ligne):
+        if c == '"':
+            dedans = not dedans
+        elif c == '#' and not dedans:
+            return i
+    return len(ligne)
+
+
+def lire_avances(lines: List[str], i: int, fin: int):
+    """La SetFeedTechnology qui commence à la ligne `i`: (la ligne qui la
+    suit, {technologie: valeur}); None si la ligne `i` n'en est pas une.
+    Datron l'écrit d'un trait ou un paramètre par ligne, entre
+    parenthèses; un commentaire n'en est pas une."""
+    texte = lines[i][:_commentaire(lines[i])]
+    if 'SetFeedTechnology' not in texte:
+        return None
+    texte = texte.split('SetFeedTechnology', 1)[1]
+    suite = i + 1
+    if '(' in texte and ')' not in texte:
+        tout = texte
+        for j in range(i + 1, fin):
+            tout += ' ' + lines[j][:_commentaire(lines[j])]
+            if ')' in tout:
+                texte, suite = tout, j + 1
+                break
+    return suite, dict(_AVANCE_RE.findall(texte.split(')')[0]))
+
+
+def poser_avances(lines: List[str], i: int, fin: int, feeds: Dict,
+                  garder: bool = True) -> bool:
+    """Réécrit sur une ligne la SetFeedTechnology de la ligne `i`. Les
+    technologies absentes de `feeds` gardent leur valeur (`garder`)."""
+    lu = lire_avances(lines, i, fin)
+    if lu is None:
+        return False
+    suite, avances = lu
+    if not garder:
+        avances = {}
+    avances.update({k: str(int(v)) for k, v in feeds.items() if v})
+    ln = lines[i]
+    indent = ln[:len(ln) - len(ln.lstrip())]
+    note = ln[_commentaire(ln):].strip()
+    lines[i:suite] = [
+        f"{indent}SetFeedTechnology ("
+        + " ".join(f"{k}={v}" for k, v in avances.items()) + ")"
+        + (f"    {note}" if note else "")]
+    return True
+
+
 def replace_tool(code: str, old_article: str, new_article: str,
                  new_name: str = "",
                  rpm: Optional[int] = None,
@@ -34,7 +90,12 @@ def replace_tool(code: str, old_article: str, new_article: str,
     tool_re = re.compile(
         r'Tool\s+(?:type|name)\s*=\s*"' + re.escape(old_article) + r'"')
 
-    for i, ln in enumerate(lines):
+    i = -1
+    while i + 1 < len(lines):    # (des avances sur 5 lignes en font une)
+        i += 1
+        ln = lines[i]
+        if ln.lstrip().startswith('#'):
+            continue             # en commentaire: rien ne s'exécute
         if tool_re.search(ln):
             new_ln = tool_re.sub(f'Tool type="{new_article}"', ln)
             # newRpm inline (convention Datron): maj sur place
@@ -44,11 +105,8 @@ def replace_tool(code: str, old_article: str, new_article: str,
                                 r'\g<1>' + str(int(rpm)), new_ln)
             if new_name:
                 # Remplacer/ajouter le commentaire outil de la ligne
-                if '#' in new_ln:
-                    new_ln = new_ln[:new_ln.index('#')].rstrip() \
-                        + f"    #{new_name}"
-                else:
-                    new_ln = new_ln.rstrip() + f"    #{new_name}"
+                new_ln = new_ln[:_commentaire(new_ln)].rstrip() \
+                    + f"    #{new_name}"
             lines[i] = new_ln
             count += 1
             pending = 2  # maj Rpm/feeds sur les lignes qui suivent
@@ -63,11 +121,8 @@ def replace_tool(code: str, old_article: str, new_article: str,
             indent = ln[:len(ln) - len(stripped)]
             lines[i] = f"{indent}Rpm = {int(rpm)}"
             pending -= 1
-        elif feeds and "SetFeedTechnology" in ln:
-            parts = " ".join(
-                f"{k}={int(v)}" for k, v in feeds.items() if v)
-            indent = ln[:len(ln) - len(stripped)]
-            lines[i] = f"{indent}SetFeedTechnology ({parts})"
+        elif feeds and any(feeds.values()) and poser_avances(
+                lines, i, len(lines), feeds, garder=False):
             pending -= 1
 
     return "\n".join(lines), count
@@ -116,7 +171,7 @@ def adjust_depths(code: str, offset: float = 0.0, scale: float = 1.0,
     for i in range(start, end):
         for key in keys:
             lines[i] = re.sub(
-                re.escape(key) + r'\s*=\s*([\d.]+)',
+                r'\b' + re.escape(key) + r'\s*=\s*([\d.]+)',
                 _make_adj(key), lines[i])
 
     return "\n".join(lines), count
@@ -320,6 +375,7 @@ _FUNC_RE = re.compile(
 _PARAM_RE = re.compile(r'(\w+)\s*=\s*("[^"]*"|[-+]?[\d.]+)')
 
 
+_NOMBRE_RE = re.compile(r'[-+]?(\d+\.?\d*|\.\d+)')
 _FIN_PROGRAMME_RE = re.compile(r'^\s*endprogram\b')
 _SEQUENCES_RE = re.compile(r'^\$\$\$\s*(\S+)', re.MULTILINE)
 _DECLARES_RE = re.compile(r'^\s*(?:export\s+)?program\s+(\w+)', re.MULTILINE)
@@ -418,7 +474,10 @@ def analyze_subprogram(code: str, name: str,
             info['rpm'] = int(m.group(1))
             continue
         if 'SetFeedTechnology' in stripped:
-            info['feeds'] = {k: v for k, v in _PARAM_RE.findall(stripped)}
+            lu = lire_avances(lines, start + offset, end)
+            if lu is not None:
+                info['feeds'] = {k: v for k, v in lu[1].items()
+                                 if _NOMBRE_RE.fullmatch(v)}
             continue
         fm = re.match(
             r'(' + '|'.join(re.escape(f) for f in _DATRON_FUNCS)
@@ -476,7 +535,7 @@ def set_function_param(code: str, name: str, key: str,
     if info['kind'] != 'function' or info['line'] < 0:
         return code, 0
     lines = code.split('\n')
-    pattern = re.compile(re.escape(key) + r'\s*=\s*("[^"]*"|[-+]?[\d.]+)')
+    pattern = re.compile(r'\b' + re.escape(key) + r'\s*=\s*("[^"]*"|[-+]?[\d.]+)')
     text = f'"{value}"' if isinstance(value, str) else f"{value:g}"
     # l'appel peut s'étaler sur plusieurs lignes
     for idx in info.get('param_lines') or [info['line']]:
@@ -487,14 +546,35 @@ def set_function_param(code: str, name: str, key: str,
     return code, 0
 
 
+def _lignes_de_l_outil(lines, start: int, end: int, outil: str) -> List[int]:
+    """Les lignes du sous-programme (hors commentaires) où `outil` est en
+    broche. Un sous-programme peut en prendre deux: le formulaire en montre
+    un (le dernier, `analyze_subprogram`), ses réglages ne valent que pour
+    celui-là. Sans outil: toutes."""
+    sortie, en_broche = [], not outil
+    for i in range(start, end):
+        texte = lines[i][:_commentaire(lines[i])]
+        m = re.search(r'Tool\s+(?:type|name)\s*=\s*"([^"]+)"', texte)
+        if m and outil:
+            en_broche = m.group(1) == outil
+        if en_broche and texte.strip():
+            sortie.append(i)
+    return sortie
+
+
 def set_subprogram_rpm(code: str, name: str, rpm: int) -> Tuple[str, int]:
-    """Change le régime d'un sous-programme (Rpm = N ou newRpm=N)."""
+    """Change le régime d'un sous-programme (Rpm = N ou newRpm=N): celui
+    que montre le formulaire, partout où son outil tourne à ce régime."""
     start, end = subprogram_body(code, name)
     if start < 0:
         return code, 0
     lines = code.split('\n')
+    info = analyze_subprogram(code, name)
     count = 0
-    for i in range(start, end):
+    for i in _lignes_de_l_outil(lines, start, end, info['tool']):
+        m = re.search(r'\b(?:newRpm\s*[= ]|Rpm\s*=)\s*(\d+)', lines[i])
+        if not m or int(m.group(1)) != info['rpm']:
+            continue
         if re.search(r'newRpm\s*[= ]\s*\d+', lines[i]):
             lines[i] = re.sub(r'(newRpm\s*[= ]\s*)\d+',
                               r'\g<1>' + str(int(rpm)), lines[i])
@@ -524,7 +604,9 @@ def rename_subprogram(code: str, old: str, new: str) -> Tuple[str, int]:
                        re.escape(old) + r'(")')
     call_prog = re.compile(r'(callProgram\s*=\s*)' +
                            re.escape(old) + r'\b')
-    bare = re.compile(r'^(\s*)' + re.escape(old) + r'\s*$')
+    # l'appel, suivi ou non d'un commentaire ou de ses paramètres
+    bare = re.compile(r'^(\s*)' + re.escape(old)
+                      + r'(?=\s*(?:#|\(|$)|\s+[\w"])')
     muted = re.compile(r'^(\s*#\s*)' + re.escape(old) + r'\s*$')
     for i, ln in enumerate(lines):
         new_ln = ln
@@ -546,33 +628,31 @@ def rename_subprogram(code: str, old: str, new: str) -> Tuple[str, int]:
 
 def set_subprogram_feeds(code: str, name: str,
                          feeds: Dict[str, int]) -> Tuple[str, int]:
-    """Réécrit la SetFeedTechnology d'un sous-programme.
+    """Réécrit la SetFeedTechnology d'un sous-programme; les avances
+    absentes de `feeds` restent celles du programme.
 
     La forme d'origine peut être sans parenthèses
     (`SetFeedTechnology finishing=3800 plunge=1000`) ou multi-lignes;
     on émet la forme parenthésée, acceptée dans les deux cas."""
-    parts = " ".join(f"{k}={int(v)}" for k, v in feeds.items() if v)
-    if not parts:
+    if not any(feeds.values()):
         return code, 0
     start, end = subprogram_body(code, name)
     if start < 0:
         return code, 0
     lines = code.split('\n')
-    for i in range(start, end):
-        if 'SetFeedTechnology' not in lines[i]:
+    info = analyze_subprogram(code, name)
+    count = 0
+    # (de la fin vers le début: une écriture sur 5 lignes en fait une)
+    for i in reversed(_lignes_de_l_outil(lines, start, end, info['tool'])):
+        lu = lire_avances(lines, i, end)
+        if lu is None:
             continue
-        indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-        # Forme multi-lignes: absorber jusqu'à la parenthèse fermante
-        drop_to = i
-        if '(' in lines[i] and ')' not in lines[i]:
-            for j in range(i + 1, end):
-                drop_to = j
-                if ')' in lines[j]:
-                    break
-        lines[i:drop_to + 1] = [
-            f"{indent}SetFeedTechnology ({parts})"]
-        return "\n".join(lines), 1
-    return code, 0
+        # l'avance affichée, partout où cet outil l'emploie
+        poser_avances(lines, i, end,
+                      {k: v for k, v in feeds.items()
+                       if lu[1].get(k) == info['feeds'].get(k)})
+        count += 1
+    return ("\n".join(lines), count) if count else (code, 0)
 
 
 # ── Profondeur d'une séquence ($$$) ───────────────────────────────
@@ -1118,7 +1198,8 @@ def set_subprogram_tool(code: str, name: str, article: str,
                         rpm: Optional[int] = None,
                         feeds: Optional[Dict[str, int]] = None
                         ) -> Tuple[str, int]:
-    """Change l'outil d'un sous-programme (et son régime/avances).
+    """Change l'outil d'un sous-programme (et son régime/avances) — s'il
+    en prend plusieurs, celui que montre `analyze_subprogram`.
 
     La forme normalisée `Tool type="article"` est toujours émise, y
     compris quand l'original utilisait `Tool name="…"`: c'est la
@@ -1127,10 +1208,13 @@ def set_subprogram_tool(code: str, name: str, article: str,
     if start < 0:
         return code, 0
     lines = code.split('\n')
+    outil = analyze_subprogram(code, name)['tool']
     count = 0
     for i in range(start, end):
         ln = lines[i]
-        if not re.search(r'Tool\s+(?:type|name)\s*=\s*"[^"]*"', ln):
+        m = re.search(r'Tool\s+(?:type|name)\s*=\s*"([^"]*)"',
+                      ln[:_commentaire(ln)])
+        if not m or m.group(1) != outil:
             continue
         new_ln = re.sub(r'Tool\s+(?:type|name)\s*=\s*"[^"]*"',
                         f'Tool type="{article}"', ln)
@@ -1139,11 +1223,8 @@ def set_subprogram_tool(code: str, name: str, article: str,
             new_ln = re.sub(r'(newRpm\s*[= ]\s*)\d+',
                             r'\g<1>' + str(int(rpm)), new_ln)
         if tool_name:
-            if '#' in new_ln:
-                new_ln = new_ln[:new_ln.index('#')].rstrip() \
-                    + f"    #{tool_name}"
-            else:
-                new_ln = new_ln.rstrip() + f"    #{tool_name}"
+            new_ln = new_ln[:_commentaire(new_ln)].rstrip() \
+                + f"    #{tool_name}"
         lines[i] = new_ln
         count += 1
     code = "\n".join(lines)
@@ -1152,13 +1233,10 @@ def set_subprogram_tool(code: str, name: str, article: str,
     if feeds:
         start, end = subprogram_body(code, name)
         lines = code.split('\n')
-        parts = " ".join(f"{k}={int(v)}" for k, v in feeds.items() if v)
-        for i in range(start, end):
-            if 'SetFeedTechnology' in lines[i] and parts:
-                indent = lines[i][:len(lines[i])
-                                  - len(lines[i].lstrip())]
-                lines[i] = f"{indent}SetFeedTechnology ({parts})"
-                break
+        if any(feeds.values()):
+            for i in reversed(_lignes_de_l_outil(lines, start, end,
+                                                 article)):
+                poser_avances(lines, i, end, feeds, garder=False)
         code = "\n".join(lines)
     return code, count
 

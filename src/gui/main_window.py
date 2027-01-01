@@ -5576,9 +5576,8 @@ class MainWindow(QMainWindow):
             from src.io.simpl_importer import (
                 extract_neodrive_metadata, import_simpl,
                 import_simpl_as_blocks, ndmeta_a_jour)
-            with open(filepath, 'r', encoding='utf-8-sig',
-                      errors='replace') as f:
-                raw = f.read()
+            from src.core.fichiers_surs import lire_programme
+            raw = lire_programme(filepath)
             # Programme NeoDrive: reconstruction EXACTE via NDMETA.
             # Programme externe: chargement en BLOCS, qui conserve le
             # code d'origine mot pour mot — l'ancien import
@@ -7159,9 +7158,8 @@ class MainWindow(QMainWindow):
         changements d'outil."""
         from src.io.simpl_importer import extract_neodrive_metadata
         try:
-            with open(path, 'r', encoding='utf-8-sig',
-                      errors='replace') as f:
-                brut = f.read()
+            from src.core.fichiers_surs import lire_programme
+            brut = lire_programme(path)
         except OSError as exc:
             QMessageBox.warning(self, "Ouvrir",
                                 f"Impossible de lire:\n{exc}")

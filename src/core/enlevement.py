@@ -263,6 +263,19 @@ class Brut:
             else:
                 np.minimum(fen, np.maximum(t + z, self.z_bas), out=fen)
 
+    def passer(self, x0, y0, z0, x1, y1, z1, forme: Dict) -> None:
+        """Un segment de coupe, comme `appliquer` le passe."""
+        if z1 >= self.z_haut and z0 >= self.z_haut:
+            return
+        dx, dy = x1 - x0, y1 - y0
+        L2 = dx * dx + dy * dy
+        if L2 > (self.SEGMENT_COURT * self.pas) ** 2 \
+                or forme.get('forme') == 'tslot':
+            self.enlever(x0, y0, z0, x1, y1, z1, forme)
+        else:
+            self._passer_court(self._table_de(forme), x0, y0, z0, dx, dy,
+                               z1, L2)
+
     def appliquer(self, res, formes: Dict, jusqua: Optional[int] = None,
                   progression=None) -> None:
         """Passe l'outil sur le parcours, du dernier sommet appliqué

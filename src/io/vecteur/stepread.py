@@ -25,6 +25,7 @@ Convention: Z vers le haut est l'axe de l'outil. Une pièce exportée
 couchée (Y vers le haut) le dit dans le compte rendu.
 """
 
+import gc
 import math
 import re
 from typing import Dict, List, Optional, Tuple
@@ -59,6 +60,13 @@ _JETON = re.compile(r"""
   | (?P<p>[(),;=$*])
   | (?P<w>\s+)
 """, re.VERBOSE)
+
+
+#: une instruction, jusqu'à son « ; » (hors des textes) — sans jamais
+#: revenir en arrière: un fichier tronqué la ferait tourner sans fin
+_INSTRUCTION = re.compile(r"(?:[^;']++|'[^']*+')*+;")
+#: ses morceaux: un texte, un signe, ou ce qu'il y a entre deux signes
+_MORCEAU = re.compile(r"'(?:[^']|'')*'|[(),=]|[^\s(),=']+")
 
 
 def _section_donnees(texte: str) -> str:
@@ -109,7 +117,99 @@ def _liste(jetons, i):
 def lire_entites(texte: str, progress=None) -> Dict[int, tuple]:
     """{n: (TYPE, args)} — ou (\"*\", {TYPE: args}) pour une entité
     complexe (plusieurs types réunis, comme les unités)."""
+    # des centaines de milliers de petits objets, tous gardés: le ramasse-
+    # miettes les reparcourait sans cesse, pour rien
+    actif = gc.isenabled()
+    gc.disable()
+    try:
+        return _lire_entites(texte, progress)
+    finally:
+        if actif:
+            gc.enable()
+
+
+def _lire_entites(texte: str, progress) -> Dict[int, tuple]:
     donnees = _section_donnees(texte)
+    total = max(1, len(donnees))
+    entites: Dict[int, tuple] = {}
+    prochain = ou = 0
+    while True:
+        m = _INSTRUCTION.match(donnees, ou)
+        if m is None:
+            break
+        ou = m.end()
+        try:
+            _instruction(m.group(), entites)
+        except (ValueError, IndexError, StepError):
+            # pas l'écriture ordinaire: jeton par jeton, tout le fichier
+            # (un texte mal fermé décale aussi les instructions d'après)
+            return _lire_par_jetons(donnees, progress)
+        if progress is not None and ou >= prochain:
+            prochain = ou + 200_000
+            if progress(0.7 * ou / total, "lecture du STEP…") is False:
+                raise Cancelled("lecture du STEP")
+    if donnees[ou:].strip():
+        return _lire_par_jetons(donnees, progress)
+    return entites
+
+
+def _instruction(texte: str, entites) -> None:
+    """Range « #12=NOM(…); ». ValueError, IndexError: pas l'écriture
+    ordinaire."""
+    jetons = _MORCEAU.findall(texte[:-1])
+    if not jetons:
+        return
+    if jetons[1] != '=' or jetons[0][0] != '#' or jetons[2] == ',' \
+            or '=' in jetons[2:] or not jetons[0][1:].isdigit():
+        raise ValueError(texte)
+    numero = int(jetons[0][1:])
+    liste, pile, nom = [], [], False
+    for j in jetons[2:]:
+        c = j[0]
+        if c == ',':
+            nom = False
+        elif c == '#':
+            if not j[1:].isdigit():
+                raise ValueError(j)
+            liste.append(Ref(j[1:]))
+            nom = False
+        elif c in '0123456789+-':
+            liste.append(float(j))
+            nom = False
+        elif c == '(':
+            pile.append((liste, liste.pop() if nom else None))
+            liste, nom = [], False
+        elif c == ')':
+            dedans = liste
+            liste, mot = pile.pop()
+            liste.append(dedans if mot is None else (mot, dedans))
+            nom = False
+        elif c == "'":
+            liste.append(j[1:-1].replace("''", "'"))
+            nom = False
+        elif c == '.' and j[1:2].isdigit():
+            liste.append(float(j))
+            nom = False
+        elif c == '.':
+            if j[-1] != '.' or not j[1:-1].isidentifier():
+                raise ValueError(j)
+            liste.append(Enum(j[1:-1]))
+            nom = False
+        elif j in ('$', '*'):
+            liste.append(None)
+            nom = False
+        elif j.isidentifier():
+            liste.append(j)
+            nom = True
+        else:
+            raise ValueError(j)
+    if pile:
+        raise ValueError(texte)
+    _garder(numero, liste[0], entites)
+
+
+def _lire_par_jetons(donnees: str, progress=None) -> Dict[int, tuple]:
+    """La lecture qui s'accommode de tout (un fichier abîmé, tronqué)."""
     total = max(1, len(donnees))
     entites: Dict[int, tuple] = {}
     instruction: List[tuple] = []
@@ -147,6 +247,10 @@ def _ranger(instruction, entites) -> None:
         corps, _ = _valeur(instruction, 2)
     except (StepError, IndexError, ValueError):
         return
+    _garder(n, corps, entites)
+
+
+def _garder(n: int, corps, entites) -> None:
     if isinstance(corps, tuple):
         entites[n] = corps
     elif isinstance(corps, list) and corps \

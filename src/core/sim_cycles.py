@@ -2032,8 +2032,8 @@ def lire_programme(chemin: str) -> Optional[str]:
     if lu is not None and lu[0] == date:
         return lu[1]
     try:
-        with open(chemin, 'r', encoding='utf-8', errors='replace') as f:
-            texte = f.read()
+        from src.core.fichiers_surs import lire_programme
+        texte = lire_programme(chemin)
     except (OSError, ValueError):
         return None
     if len(_PROGRAMMES_LUS) > 32:

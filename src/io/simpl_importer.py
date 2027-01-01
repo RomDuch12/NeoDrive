@@ -354,9 +354,8 @@ def import_simpl_as_blocks(filepath: str,
     import os
     from src.io import simpl_batch as sb
 
-    with open(filepath, 'r', encoding='utf-8-sig',
-              errors='replace') as f:
-        content = f.read()
+    from src.core.fichiers_surs import lire_programme
+    content = lire_programme(filepath)
 
     import uuid
     program = ProgramModel()
@@ -652,8 +651,8 @@ def import_simpl(filepath: str,
     Si le fichier a été généré par NeoDrive (bloc # NDMETA en pied),
     les opérations sont reconstruites à l'identique depuis les
     métadonnées; sinon, import heuristique classique."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
+    from src.core.fichiers_surs import lire_programme
+    content = lire_programme(filepath)
 
     meta = extract_neodrive_metadata(content)
     if meta is not None and not ndmeta_a_jour(meta, content):
