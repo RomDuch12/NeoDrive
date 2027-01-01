@@ -576,49 +576,138 @@ def _tag(element) -> str:
     return tag.split('}')[-1] if isinstance(tag, str) else ''
 
 
-def _text_polylines(enfant, tolerance: float, ask, rapport: dict
-                    ) -> list[G.Polyline]:
-    """Contours d'un `<text>`, dans le repère local de l'élément.
+#: Les propriétés de texte qu'un élément transmet à ceux qu'il contient.
+_HERITEES = ('font-size', 'font-family', 'font-weight', 'text-anchor')
 
-    Le contenu vient de tous les `<tspan>` imbriqués (`itertext`) : un
-    positionnement propre à chacun (leur `x`/`dy`) n'est pas reproduit,
-    seul l'enchaînement du texte l'est — une limite documentée plutôt
-    qu'un habillage à moitié fait.
-    """
-    from . import fontmap, textvec
+#: unités d'une taille de police, en unités utilisateur
+_TAILLES = {'': 1.0, 'px': 1.0, 'pt': 96 / 72, 'pc': 16.0,
+            'mm': 96 / 25.4, 'cm': 96 / 2.54, 'in': 96.0}
 
-    texte = ''.join(enfant.itertext())
-    if not texte.strip():
-        return []
-    taille = _numbers(enfant.get('font-size', ''))
-    taille = taille[0] if taille else 16.0
-    if taille <= 0:
-        return []
-    famille = (enfant.get('font-family', '') or 'sans-serif').split(',')[0]
+
+def _style_texte(element, herite: dict) -> dict:
+    """Le style de texte d'un élément: le sien (attribut, puis `style=`,
+    qui l'emporte: Inkscape n'écrit que lui) par-dessus l'hérité.
+    `font-size` en est toujours un nombre, en unités utilisateur."""
+    sien = {c: element.get(c) for c in _HERITEES if element.get(c)}
+    for morceau in (element.get('style') or '').split(';'):
+        cle, _sep, valeur = morceau.partition(':')
+        if cle.strip() in _HERITEES and valeur.strip():
+            sien[cle.strip()] = valeur.replace('!important', '').strip()
+    if not sien:
+        return herite
+    style = dict(herite, **sien)
+    if 'font-size' in sien:
+        parent = herite.get('font-size', 16.0)
+        m = re.match(r'\s*([-+]?[\d.]+(?:[eE][-+]?\d+)?)\s*([a-z%]*)',
+                     sien['font-size'])
+        taille = parent
+        if m:
+            try:
+                n, unite = float(m.group(1)), m.group(2)
+                taille = (n * parent if unite == 'em'
+                          else n * parent / 100 if unite == '%'
+                          else n * _TAILLES.get(unite, 1.0))
+            except ValueError:
+                pass
+        style['font-size'] = taille
+    return style
+
+
+def _police_de(style: dict, ask, rapport: dict) -> str:
+    """Le fichier de police d'un style de texte."""
+    from . import fontmap
+    famille = str(style.get('font-family') or 'sans-serif').split(',')[0]
     nom = famille.strip().strip('\'"') or 'Arial'
-    ancre = (enfant.get('text-anchor', 'start') or 'start').strip()
-    xs = _numbers(enfant.get('x', '')) or [0.0]
-    ys = _numbers(enfant.get('y', '')) or [0.0]
-    x, y = xs[0], ys[0]
-
-    police, exact = fontmap.resolve(nom, ask=ask)
+    if nom.lower() in ('sans-serif', 'sans'):
+        nom = 'Arial'
+    graisse = str(style.get('font-weight') or '')
+    gras = graisse.startswith('bold') or graisse in ('600', '700', '800',
+                                                     '900')
+    police, exact = fontmap.resolve(f'{nom} Bold' if gras else nom, ask=ask)
     if not exact:
         rapport['police_substituee'][nom] = (
             rapport['police_substituee'].get(nom, 0) + 1)
+    return police
 
-    contours = textvec.outline(texte, taille, police, tolerance_mm=tolerance)
-    if not contours:
-        return []
-    if ancre in ('middle', 'end'):
-        largeur = textvec.advance_width(texte, taille, police)
-        dx = -largeur / 2 if ancre == 'middle' else -largeur
-    else:
-        dx = 0.0
-    return [[(px + x + dx, py + y) for px, py in poly] for poly in contours]
+
+def _text_polylines(enfant, tolerance: float, ask, rapport: dict,
+                    herite: dict = None) -> list[G.Polyline]:
+    """Contours d'un `<text>`, dans le repère local de l'élément (Y vers
+    le bas, comme tout le SVG).
+
+    Chaque `<tspan>` garde son style et sa place: `x`/`y` ouvrent un
+    nouveau morceau (aligné à part), `dx`/`dy` le décalent. Une position
+    donnée lettre par lettre est ramenée à celle de la première.
+    """
+    from . import textvec
+
+    # les morceaux: [x, y, ancre, [(texte, style, dx, dy), …]]
+    morceaux = []
+    espace = '{http://www.w3.org/XML/1998/namespace}space'
+    fin_blanche = [True]        # (un blanc en tête, ou doublé, ne compte pas)
+
+    def dire(texte, style, garder, decalage):
+        if not texte:
+            return False
+        if not garder:
+            texte = re.sub(r'\s+', ' ', texte)
+            if fin_blanche[0]:
+                texte = texte.lstrip(' ')
+            if not texte:
+                return False
+            fin_blanche[0] = texte.endswith(' ')
+        morceaux[-1][3].append((texte, style, *decalage))
+        return True
+
+    def descendre(el, herite, garder):
+        style = _style_texte(el, herite)
+        garder = (el.get(espace) or ('preserve' if garder else '')
+                  ) == 'preserve'
+        xs, ys = _numbers(el.get('x', '')), _numbers(el.get('y', ''))
+        if xs or ys or not morceaux:
+            avant = morceaux[-1] if morceaux else (0.0, 0.0)
+            morceaux.append([xs[0] if xs else avant[0],
+                             ys[0] if ys else avant[1],
+                             str(style.get('text-anchor') or 'start'), []])
+            fin_blanche[0] = True
+        decalage = ((_numbers(el.get('dx', '')) or [0.0])[0],
+                    (_numbers(el.get('dy', '')) or [0.0])[0])
+        if dire(el.text, style, garder, decalage):
+            decalage = (0.0, 0.0)
+        for sous in el:
+            if _tag(sous) in ('tspan', 'a'):
+                descendre(sous, style, garder)
+            dire(sous.tail, style, garder, (0.0, 0.0))
+
+    descendre(enfant, herite or {}, False)
+    sortie = []
+    for x, y, ancre, suite in morceaux:
+        if suite and not suite[-1][0].strip():
+            suite = suite[:-1]
+        poses, plume, haut = [], 0.0, 0.0
+        for texte, style, dx, dy in suite:
+            taille = float(style.get('font-size', 16.0))
+            plume += dx
+            haut += dy
+            if taille <= 0:
+                continue
+            police = _police_de(style, ask, rapport)
+            poses.append((textvec.outline(
+                texte, taille, police, tolerance_mm=tolerance, em=True),
+                plume, haut))
+            plume += textvec.advance_width(texte, taille, police, em=True)
+        depart = x - (plume / 2 if ancre == 'middle'
+                      else plume if ancre == 'end' else 0.0)
+        for contours, px0, py0 in poses:
+            # (un glyphe monte, l'axe Y d'un SVG descend)
+            sortie += [[(depart + px0 + px, y + py0 - py) for px, py in poly]
+                       for poly in contours]
+    return sortie
 
 
 def _walk(element, matrice, tolerance: float, out: list, rapport: dict,
-          ask=None) -> None:
+          ask=None, herite: dict = None) -> None:
+    herite = _style_texte(element, herite or {})
     for enfant in element:
         tag = _tag(enfant)
         if tag in _SKIP:
@@ -626,10 +715,11 @@ def _walk(element, matrice, tolerance: float, out: list, rapport: dict,
         locale = mat_mul(parse_transform(enfant.get('transform', '')),
                          matrice)
         if tag in _GROUPS:
-            _walk(enfant, locale, tolerance, out, rapport, ask)
+            _walk(enfant, locale, tolerance, out, rapport, ask, herite)
             continue
         if tag == 'text':
-            contours = _text_polylines(enfant, tolerance, ask, rapport)
+            contours = _text_polylines(enfant, tolerance, ask, rapport,
+                                        herite)
             if not contours:
                 rapport['textes'] += 1
             else:

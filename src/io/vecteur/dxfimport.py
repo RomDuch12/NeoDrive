@@ -224,7 +224,7 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
     import math
 
     if kind == 'TEXT':
-        texte = entity.dxf.get('text', '')
+        texte = entity.plain_text()     # (%%c, %%d, %%p traduits)
         if not texte.strip():
             return []
         hauteur = entity.dxf.get('height', 0.0) or 0.0
@@ -232,12 +232,19 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
             return []
         style_name = entity.dxf.get('style', 'Standard')
         rotation = entity.dxf.get('rotation', 0.0) or 0.0
-        insert = entity.dxf.get('insert', (0.0, 0.0))
         lignes = [texte]
-        halign = int(entity.dxf.get('halign', 0) or 0)
-        col = 'right' if halign == 2 else ('center' if halign in (1, 4) else 'left')
-        row = 'top'
+        # le point qui compte dépend de l'alignement: « insert » n'est
+        # que le départ d'un texte à gauche sur sa ligne de base
+        ancre, insert, second = entity.get_placement()
+        nom = ancre.name
+        col = ('right' if nom.endswith('RIGHT') else
+               'center' if nom.endswith('CENTER') or nom == 'MIDDLE'
+               else 'left')
+        row = ('top' if nom.startswith('TOP') else
+               'bottom' if nom.startswith('BOTTOM') else
+               'middle' if nom.startswith('MIDDLE') else 'base')
         pas = hauteur * 1.667
+        etroit = entity.dxf.get('width', 1.0) or 1.0
     else:                                              # MTEXT
         try:
             texte = entity.plain_text()
@@ -250,8 +257,9 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
         if hauteur <= 0:
             return []
         style_name = entity.dxf.get('style', 'Standard')
-        rotation = entity.dxf.get('rotation', 0.0) or 0.0
+        rotation = entity.get_rotation()
         insert = entity.dxf.get('insert', (0.0, 0.0))
+        etroit, second = 1.0, None
         point = int(entity.dxf.get('attachment_point', 1) or 1)
         col = 'left' if point in (1, 4, 7) else ('right' if point in (3, 6, 9) else 'center')
         row = 'top' if point <= 3 else ('bottom' if point >= 7 else 'middle')
@@ -263,6 +271,19 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
     if not exact:
         report.font_substitutions[nom_police] = (
             report.font_substitutions.get(nom_police, 0) + 1)
+
+    if second is not None and nom in ('FIT', 'ALIGNED'):
+        # entre deux points: la largeur s'y cale (la hauteur suit en
+        # « aligné », reste en « ajusté »)
+        longueur = math.hypot(second[0] - insert[0], second[1] - insert[1])
+        naturelle = textvec.advance_width(texte, hauteur, police)
+        if longueur > 1e-9 and naturelle > 1e-9:
+            rotation = math.degrees(math.atan2(second[1] - insert[1],
+                                               second[0] - insert[0]))
+            if nom == 'ALIGNED':
+                hauteur *= longueur / (naturelle * etroit)
+            else:
+                etroit = longueur / naturelle
 
     # chaque ligne, posée dans son propre repère puis calée sur le bloc
     largeurs = [textvec.advance_width(l, hauteur, police) for l in lignes]
@@ -297,6 +318,8 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
         shift_y = -haut
     elif row == 'bottom':
         shift_y = -bas
+    elif row == 'base':
+        shift_y = 0.0
     else:
         shift_y = -(haut + bas) / 2
 
@@ -307,7 +330,7 @@ def _text_polylines(entity, kind: str, tolerance: float, doc,
     for poly in contours:
         nouveau = []
         for x, y in poly:
-            x, y = x + shift_x, y + shift_y
+            x, y = (x + shift_x) * etroit, y + shift_y
             x, y = x * cos_r - y * sin_r, x * sin_r + y * cos_r
             nouveau.append((x + ix, y + iy))
         placed.append(nouveau)

@@ -3284,9 +3284,6 @@ class ParameterFormWidget(QScrollArea):
         self._tool_library: Optional[ToolLibrary] = None
         self._title_browse_btn: Optional[QPushButton] = None
         self._fav_star_btn: Optional[QPushButton] = None
-        self._instances_vbox = None
-        self._instance_rows: list = []
-        self._instance_count_hint = 0
         self._opfields_vbox = None
         self._opfield_rows: list = []
         self._var_bind_widgets: Dict[str, QWidget] = {}
@@ -3979,8 +3976,6 @@ class ParameterFormWidget(QScrollArea):
         self._mini_selection = None
         self._current_op = op
         self._montrer_barre_calcul(op)
-        self._instances_vbox = None
-        self._instance_rows = []
         self._opfields_vbox = None
         self._opfield_rows = []
         self._var_bind_widgets = {}
@@ -5879,9 +5874,6 @@ class ParameterFormWidget(QScrollArea):
                     val if (val > 0 and val != base) else 0
             except RuntimeError:
                 pass
-        # Instances similaires (même sous-programme)
-        if self._instances_vbox is not None:
-            params['instances'] = self._read_instance_rows()
         # Champs de saisie opérateur
         if getattr(self, '_opfields_vbox', None) is not None:
             params['fields'] = self._read_operator_fields()
@@ -5907,12 +5899,6 @@ class ParameterFormWidget(QScrollArea):
         return params
 
     # ── Instances similaires dans le même sous-programme ──
-
-    def _instance_finish_key(self) -> str:
-        if self._current_op and \
-                self._current_op.operation_type == "surfacage_rectangle":
-            return 'finishing_z'
-        return 'finishing_xy'
 
     # ── Bloc SimPl importé: fiche du sous-programme ──
 
@@ -7632,144 +7618,6 @@ class ParameterFormWidget(QScrollArea):
             return
         box.setLayout(grid)
         self._layout.addWidget(box)
-
-    def _rebuild_instance_widgets(self, data: list):
-        """(Re)construit les sous-formulaires d'instances + bouton +."""
-        v = self._instances_vbox
-        while v.count():
-            item = v.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        self._instance_rows = []
-        self._instance_count_hint = len(data)
-        if data:
-            # Récapitulatif: l'opération elle-même est l'instance 1
-            info = QLabel(
-                f"{len(data) + 1} instances dans le sous-programme "
-                f"(1 = formulaire ci-dessus)")
-            info.setStyleSheet(
-                f"color: {COLORS['text_dim']}; font-size: 10px;")
-            v.addWidget(info)
-        for i, inst in enumerate(data):
-            v.addWidget(self._make_instance_widget(inst, i))
-        add_btn = QPushButton("+ Instance similaire")
-        add_btn.setToolTip(
-            "Ajoute une instance avec Position/Dimension/rayon/Pz/"
-            "finition/répétition propres, usinée dans le même "
-            "sous-programme (1er déplacement SafeRapid, suivants Rapid)")
-        add_btn.setStyleSheet(
-            "QPushButton { background: #313244; color: #94e2d5; "
-            "padding: 4px 8px; border-radius: 4px; font-size: 11px; }"
-            "QPushButton:hover { background: #45475a; }")
-        add_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        add_btn.clicked.connect(self._on_add_instance)
-        v.addWidget(add_btn)
-
-    def _read_instance_rows(self) -> list:
-        out = []
-        for row in self._instance_rows:
-            inst = {}
-            for key, w in row.items():
-                try:
-                    inst[key] = w.value()
-                except RuntimeError:
-                    inst = None
-                    break
-            if inst is not None:
-                out.append(inst)
-        return out
-
-    def _main_form_value(self, key: str, default: float) -> float:
-        w = self._widgets.get(key)
-        if w is not None and hasattr(w, 'value'):
-            try:
-                return float(w.value())
-            except (RuntimeError, TypeError, ValueError):
-                pass
-        return default
-
-    def _on_add_instance(self):
-        """Ajoute une instance pré-remplie depuis le formulaire
-        principal, décalée en X de dimX + 10 mm."""
-        if self._instances_vbox is None:
-            return
-        data = self._read_instance_rows()
-        wx = self._main_form_value('width_x', 10.0)
-        x0 = 0.0
-        y0 = 0.0
-        try:
-            if 'x' in self._coord_widgets:
-                x0 = float(self._coord_widgets['x'].value())
-            if 'y' in self._coord_widgets:
-                y0 = float(self._coord_widgets['y'].value())
-        except RuntimeError:
-            pass
-        if data:
-            # Partir de la dernière instance plutôt que du form principal
-            last = data[-1]
-            x0 = float(last.get('pos_x', x0))
-            y0 = float(last.get('pos_y', y0))
-            wx = float(last.get('width_x', wx))
-        inst = {
-            'pos_x': x0 + wx + 10.0,
-            'pos_y': y0,
-            'width_x': wx,
-            'width_y': self._main_form_value('width_y', 10.0),
-            'depth': self._main_form_value('depth', 1.0),
-            'finishing': self._main_form_value(
-                self._instance_finish_key(), 0.0),
-            'repeat_x_count': 1, 'repeat_x_step': 0.0,
-            'repeat_y_count': 1, 'repeat_y_step': 0.0,
-        }
-        if self._current_op and \
-                self._current_op.operation_type != "surfacage_rectangle":
-            inst['corner_radius'] = self._main_form_value(
-                'corner_radius', 0.0)
-        if data:
-            last = data[-1]
-            for k in ('width_y', 'depth', 'finishing', 'corner_radius'):
-                if k in inst and k in last:
-                    inst[k] = last[k]
-        data.append(inst)
-        self._rebuild_instance_widgets(data)
-        self._on_param_changed()
-
-    def _on_remove_instance(self, num: int):
-        if self._instances_vbox is None:
-            return
-        data = self._read_instance_rows()
-        if 0 <= num < len(data):
-            del data[num]
-            self._rebuild_instance_widgets(data)
-            self._on_param_changed()
-
-    def _move_instance(self, num: int, delta: int):
-        """▲/▼: change l'ordre d'usinage des instances."""
-        if self._instances_vbox is None:
-            return
-        data = self._read_instance_rows()
-        tgt = num + delta
-        if not (0 <= num < len(data) and 0 <= tgt < len(data)):
-            return
-        data[num], data[tgt] = data[tgt], data[num]
-        self._rebuild_instance_widgets(data)
-        self._on_param_changed()
-
-    def _duplicate_instance(self, num: int):
-        """⧉: duplique une instance, insérée juste après l'originale
-        et décalée en X de sa largeur + 10 mm."""
-        if self._instances_vbox is None:
-            return
-        data = self._read_instance_rows()
-        if not (0 <= num < len(data)):
-            return
-        clone = dict(data[num])
-        clone['pos_x'] = float(clone.get('pos_x', 0.0)) + \
-            float(clone.get('width_x', 0.0) or 0.0) + 10.0
-        data.insert(num + 1, clone)
-        self._rebuild_instance_widgets(data)
-        self._on_param_changed()
 
     def _on_create_return_shift(self):
         """Crée une opération décalage inverse et émet le signal."""

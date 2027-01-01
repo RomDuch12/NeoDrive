@@ -248,6 +248,16 @@ class Trace(AbstractOperation):
             return 1
         return 0
 
+    @classmethod
+    def _distance(cls, params: Dict[str, Any]) -> float:
+        """Du contour au centre de la fraise (<0 dedans, >0 dehors)."""
+        try:
+            d = float(params.get('_diametre_outil') or 0.0)
+            s = float(params.get('surepaisseur_xy') or 0.0)
+        except (TypeError, ValueError):
+            d, s = 0.0, 0.0
+        return cls.cote(params) * (max(0.0, d) / 2.0 + max(0.0, s))
+
     @staticmethod
     def _ferme(pts) -> bool:
         return (len(pts) >= 4 and abs(pts[0][0] - pts[-1][0]) < 1e-9
@@ -276,15 +286,9 @@ class Trace(AbstractOperation):
         else:
             p = cls.path_points(params, x, y, op_points, compenser=False)
             bruts = [p] if len(p) >= 2 else []
-        sens = cls.cote(params)
-        if not sens:
+        if not cls.cote(params):
             return bruts
-        try:
-            d = float(params.get('_diametre_outil') or 0.0)
-            s = float(params.get('surepaisseur_xy') or 0.0)
-        except (TypeError, ValueError):
-            d, s = 0.0, 0.0
-        distance = sens * (max(0.0, d) / 2.0 + max(0.0, s))
+        distance = cls._distance(params)
         sortie = []
         for p in bruts:
             if not cls._ferme(p) or abs(distance) < 1e-9:
@@ -292,6 +296,22 @@ class Trace(AbstractOperation):
                 continue
             sortie += cls._decaler(p, distance)
         return sortie
+
+    @classmethod
+    def contours_perdus(cls, params: Dict[str, Any], x: float = 0.0,
+                        y: float = 0.0, op_points: List[Dict] = None
+                        ) -> Tuple[int, int]:
+        """(contours où l'outil n'entre pas, contours du tracé): une
+        découpe intérieure plus étroite que la fraise ne s'usine pas."""
+        bruts = cls.chemins(dict(params, cote_outil=cls.COTES[0]),
+                            x, y, op_points)
+        if cls.cote(params) >= 0 or str(params.get('shape')) == "Texte":
+            return 0, len(bruts)
+        distance = cls._distance(params)
+        if abs(distance) < 1e-9:
+            return 0, len(bruts)
+        return sum(1 for p in bruts if cls._ferme(p)
+                   and not cls._decaler(p, distance)), len(bruts)
 
     @staticmethod
     def _decaler(pts, distance: float) -> List[List[Tuple]]:

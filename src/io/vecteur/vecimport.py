@@ -323,7 +323,8 @@ class PathBuilder:
             cle = nom_police or '(non déclarée)'
             self.font_substitutions[cle] = self.font_substitutions.get(cle, 0) + 1
         contours = textvec.outline(texte, taille, police,
-                                   tolerance_mm=max(self.tolerance, 1e-3))
+                                   tolerance_mm=max(self.tolerance, 1e-3),
+                                   em=True)
         if not contours:
             return
         combine = mat_mul(tm, self.ctm)

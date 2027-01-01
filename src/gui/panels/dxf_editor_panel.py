@@ -2362,8 +2362,7 @@ class DxfEditorPanel(QWidget):
             self.info_label.setText(
                 f"« {op.name} » n'a pas d'empreinte à dessiner")
             return
-        self._montrer_calque('drawn') if hasattr(
-            self, '_montrer_calque') else None
+        self._montrer_calque('drawn')
         self.info_label.setText(
             f"« {op.name} » posée en {n} entité(s) sur le calque Dessin "
             "— F2 pour la cote, flèches pour déplacer")
@@ -2634,6 +2633,13 @@ class DxfEditorPanel(QWidget):
             onglet = self._onglets_calque.get(self._calque_ouvert)
             if onglet is not None and not onglet.est_visible():
                 onglet.bouton_oeil.setChecked(True)
+
+    def _montrer_calque(self, cle: str) -> None:
+        """Rouvre l'œil d'un calque masqué: ce qu'on vient d'y poser
+        doit se voir."""
+        onglet = self._onglets_calque.get(cle)
+        if onglet is not None and not onglet.est_visible():
+            onglet.bouton_oeil.setChecked(True)
 
     def _on_calque_visible(self, cle: str, visible: bool):
         """Clic sur l'ŒIL d'un calque."""

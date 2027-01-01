@@ -120,8 +120,21 @@ def formats_lisibles() -> str:
     return f"{natifs} — CDR indisponible ({etat.get('raison', '')})"
 
 
-def lire(chemin, *, tolerance_mm: float = TOLERANCE_MM,
-         units_mm: float = None, progress=None, ask=None, options=None):
+def lire(chemin, **reglages):
+    """Tracés d'un dessin, quel que soit son format (voir `_lire`). Un
+    fichier abîmé rend une `DxfError` qui le dit, jamais l'erreur interne
+    de la bibliothèque qui a buté dessus."""
+    from .dxfimport import DxfError
+    try:
+        return _lire(chemin, **reglages)
+    except (StopIteration, LookupError, ArithmeticError, TypeError,
+            AttributeError, AssertionError) as err:
+        raise DxfError(f"fichier abîmé ou mal formé ({type(err).__name__}: "
+                       f"{err})") from err
+
+
+def _lire(chemin, *, tolerance_mm: float = TOLERANCE_MM,
+          units_mm: float = None, progress=None, ask=None, options=None):
     """Tracés d'un dessin, quel que soit son format.
 
     Rend `({calque: [Chemin]}, rapport)`. Un `Chemin` porte ses

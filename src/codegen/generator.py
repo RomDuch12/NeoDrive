@@ -320,8 +320,7 @@ class SimPlGenerator:
                 self.ops_sans_parcours.append((nom, raison))
         return muettes
 
-    @staticmethod
-    def _sans_geometrie(op) -> str:
+    def _sans_geometrie(self, op) -> str:
         """Pourquoi un Tracé ou un Ébavurage n'a rien à parcourir, ou
         ""."""
         try:
@@ -335,10 +334,17 @@ class SimPlGenerator:
                 if op.params.get('manual_seq') and str(
                         op.params.get('frozen_seq', '') or '').strip():
                     return ""
-                if not Trace.z_levels(op.params) or not any(
+                # le Ø de l'outil compris: une découpe intérieure plus
+                # étroite que la fraise n'a pas de parcours non plus
+                params = dict(op.params,
+                              _diametre_outil=self._diametre_outil(op))
+                if not Trace.z_levels(params) or not any(
                         len(p) >= 2 for p in Trace.chemins(
-                            op.params, op.x, op.y, op.points)):
-                    return "tracé sans géométrie"
+                            params, op.x, op.y, op.points)):
+                    perdus, _n = Trace.contours_perdus(
+                        params, op.x, op.y, op.points)
+                    return ("l'outil n'entre pas dans le contour"
+                            if perdus else "tracé sans géométrie")
         except Exception:
             pass                # (illisible: la génération le dira)
         return ""

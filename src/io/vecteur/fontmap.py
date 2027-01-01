@@ -7,11 +7,15 @@ le pont vers ce que le poste a réellement : `textvec.available_fonts()`.
 Quand rien ne correspond, on **ne devine pas en silence**. Le texte est
 un contenu du dessin, pas un détail : rendre `Verdana` en trébuchant sur
 la première police venue produirait un résultat que personne n'a choisi.
-La substitution est donc **mémorisée par nom de police**, une fois
-décidée — en interface via `SubstituteDialog`, en ligne de commande ou en
-autotest via la police par défaut, sans jamais bloquer un import.
+La substitution est donc comptée dans le compte rendu de l'import, et
+mémorisée par nom de police quand un `ask` la choisit; sans lui, c'est la
+police par défaut, sans jamais bloquer un import.
 """
 from __future__ import annotations
+
+import functools
+import pathlib
+import re
 
 from . import textvec
 
@@ -30,42 +34,59 @@ COMMON_ALIASES = {
 }
 
 
-def _settings():
-    from . import session
-    return session.settings()
-
-
-def _key(nom: str) -> str:
-    return f'polices/substitution/{nom.strip().lower()}'
+#: les substitutions choisies, {nom en minuscules: chemin} — le temps de
+#: la séance
+_CHOIX: dict = {}
 
 
 def remembered(nom: str) -> str:
     """Le chemin déjà choisi pour ce nom de police, ou vide."""
-    if not nom:
-        return ''
-    return str(_settings().value(_key(nom)) or '')
+    return _CHOIX.get((nom or '').strip().lower(), '')
 
 
 def remember(nom: str, chemin: str) -> None:
-    """Mémorise un choix — un seul dialogue par nom de police, pour toujours."""
+    """Mémorise un choix."""
     if nom:
-        _settings().setValue(_key(nom), chemin)
+        _CHOIX[nom.strip().lower()] = chemin
 
 
 def forget(nom: str) -> None:
-    if nom:
-        _settings().remove(_key(nom))
+    _CHOIX.pop((nom or '').strip().lower(), None)
 
 
+def _normal(nom: str) -> str:
+    """« ABCDEF+Arial-BoldMT », « Arial,Bold » → « arial bold »."""
+    nom = re.sub(r'^[A-Z]{6}\+', '', nom.strip())
+    nom = re.sub(r'(PS)?MT\b', '', nom)
+    nom = re.sub(r'[-,_]+', ' ', nom).lower()
+    nom = re.sub(r'\b(regular|normal|roman)$', '', nom.strip())
+    return ' '.join(nom.split())
+
+
+@functools.lru_cache(maxsize=256)
 def _by_family(nom: str) -> str:
-    """Cherche `nom` parmi les polices installées, tolérant sur la casse
-    et les suffixes de graisse (`Arial Bold`, `Arial,Bold`…)."""
-    cible = nom.strip().lower().replace(',', ' ')
-    for famille, chemin in textvec.available_fonts():
-        f = famille.strip().lower()
-        if f == cible or cible.startswith(f) or f.startswith(cible):
+    """Cherche `nom` parmi les polices installées: le nom complet, le nom
+    du fichier (« arialbd », ce qu'un style DXF déclare), puis la famille
+    sans sa graisse (`Arial Bold` → `Arial`)."""
+    cible = _normal(nom)
+    if not cible:
+        return ''
+    polices = [(_normal(famille), chemin)
+               for famille, chemin in textvec.available_fonts()]
+    for famille, chemin in polices:
+        if famille == cible:
             return chemin
-    return ''
+    for _famille, chemin in polices:
+        if pathlib.PurePath(chemin).stem.lower() == cible:
+            return chemin
+    # la famille la plus longue qui ouvre le nom demandé; sinon la plus
+    # courte que le nom ouvre
+    debuts = [(len(f), c) for f, c in polices
+              if f and cible.startswith(f + ' ')]
+    if debuts:
+        return max(debuts)[1]
+    suites = [(len(f), c) for f, c in polices if f.startswith(cible + ' ')]
+    return min(suites)[1] if suites else ''
 
 
 def cached_ask(ask):
@@ -119,70 +140,3 @@ def resolve(nom: str, *, ask=None) -> tuple[str, bool]:
             return (choix, True)
 
     return (textvec.default_font_path(), False)
-
-
-# --------------------------------------------------------------------------
-# Le dialogue
-# --------------------------------------------------------------------------
-
-class SubstituteDialog:
-    """Choisit une police installée à la place d'une police absente.
-
-    Une classe fine, pas un `QDialog` sous-classé : elle sert d'un bloc,
-    par `ask_via(parent)`, et n'a pas besoin d'exister au-delà.
-    """
-
-    def __init__(self, parent, nom: str, candidats) -> None:
-        from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
-                                       QLabel, QVBoxLayout)
-        self._QDialog = QDialog
-        self.dialog = QDialog(parent)
-        self.dialog.setWindowTitle('Police manquante')
-        self.dialog.setMinimumWidth(420)
-
-        dehors = QVBoxLayout(self.dialog)
-        dehors.addWidget(_riche(
-            f'<p>Le dessin utilise la police <b>{nom}</b>, absente de ce '
-            f'poste.</p>'
-            f'<p>Le texte sera rendu avec la police choisie ci-dessous — '
-            f'la forme des lettres change, pas le contenu ni la '
-            f'position. Ce choix est <b>mémorisé pour « {nom} »</b> : il ne '
-            f'sera plus demandé.</p>'))
-
-        self.combo = QComboBox()
-        for famille, chemin in candidats:
-            self.combo.addItem(famille, chemin)
-        if self.combo.count() == 0:
-            dehors.addWidget(QLabel(
-                'Aucune police installée : le texte sera vide.'))
-        dehors.addWidget(self.combo)
-
-        boutons = QDialogButtonBox(QDialogButtonBox.Ok
-                                   | QDialogButtonBox.Cancel)
-        boutons.accepted.connect(self.dialog.accept)
-        boutons.rejected.connect(self.dialog.reject)
-        dehors.addWidget(boutons)
-
-    def choice(self) -> str:
-        """Le chemin choisi, ou vide si annulé."""
-        if self.combo.count() == 0:
-            return ''
-        if self.dialog.exec() != self._QDialog.DialogCode.Accepted:
-            return ''
-        return str(self.combo.currentData())
-
-
-def _riche(html: str):
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QLabel
-    label = QLabel(html)
-    label.setTextFormat(Qt.RichText)
-    label.setWordWrap(True)
-    return label
-
-
-def ask_via(parent):
-    """Un `ask` prêt pour `resolve()`, qui pose `SubstituteDialog`."""
-    def ask(nom, candidats):
-        return SubstituteDialog(parent, nom, candidats).choice() or None
-    return ask

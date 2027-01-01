@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import logging
 import pathlib
+import struct
 
 from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
@@ -40,8 +41,51 @@ def default_font_path() -> str:
         'indiquez un fichier .ttf explicitement')
 
 
+def _nom_direct(path: pathlib.Path) -> str:
+    """Le nom lu droit dans la table `name` du fichier: 340 polices en
+    une seconde, contre quatre par fontTools."""
+    with open(path, 'rb') as fh:
+        tete = fh.read(16)
+        if tete[:4] == b'ttcf':             # une collection: la première
+            fh.seek(struct.unpack('>I', tete[12:16])[0])
+            tete = fh.read(12)
+        else:
+            fh.seek(12)
+        tables = fh.read(16 * struct.unpack('>H', tete[4:6])[0])
+        for i in range(0, len(tables), 16):
+            if tables[i:i + 4] == b'name':
+                debut, longueur = struct.unpack('>II', tables[i + 8:i + 16])
+                break
+        else:
+            return path.stem
+        fh.seek(debut)
+        bloc = fh.read(longueur)
+    _format, nombre, textes = struct.unpack('>HHH', bloc[:6])
+    best = ''
+    for i in range(nombre):
+        plateforme, _enc, _langue, ident, taille, place = struct.unpack(
+            '>6H', bloc[6 + 12 * i:18 + 12 * i])
+        if ident not in (4, 1):             # 4 = nom complet, 1 = famille
+            continue
+        brut = bloc[textes + place:textes + place + taille]
+        try:
+            valeur = brut.decode('utf-16-be' if plateforme in (0, 3)
+                                 else 'mac_roman').strip()
+        except UnicodeDecodeError:
+            continue
+        if valeur and (not best or ident == 4):
+            best = valeur
+            if ident == 4:
+                break
+    return best or path.stem
+
+
 def _family_name(path: pathlib.Path) -> str:
     """Nom de famille lu dans la table `name`, sinon le nom de fichier."""
+    try:
+        return _nom_direct(path)
+    except (OSError, struct.error):
+        pass                        # (fontTools, plus tolérant)
     try:
         font = TTFont(str(path), fontNumber=0, lazy=True)
         best = ''
@@ -125,8 +169,13 @@ def _load(font_path: str) -> tuple[TTFont, int, dict]:
     return font, upem, cmap
 
 
-def _scale_for(font, upem: float, size_mm: float) -> float:
-    """Facteur d'échelle calant la hauteur de capitale sur `size_mm`."""
+def _scale_for(font, upem: float, size_mm: float,
+               em: bool = False) -> float:
+    """Facteur d'échelle calant la hauteur de capitale sur `size_mm` —
+    ou, avec `em`, le cadratin: c'est la taille de police d'un SVG ou
+    d'un PDF (ses capitales font ~0,7 fois cette taille)."""
+    if em:
+        return size_mm / upem
     try:
         cap = font['OS/2'].sCapHeight or 0
     except (KeyError, AttributeError):
@@ -137,7 +186,8 @@ def _scale_for(font, upem: float, size_mm: float) -> float:
 
 
 def outline(text: str, size_mm: float, font_path: str = '',
-            tolerance_mm: float = 0.02) -> list[Polyline]:
+            tolerance_mm: float = 0.02, em: bool = False
+            ) -> list[Polyline]:
     """Contours d'**une ligne**, posée sur la ligne de base, début en x = 0.
 
     Le placement — alignement, interligne — relève de `layout`.
@@ -146,7 +196,7 @@ def outline(text: str, size_mm: float, font_path: str = '',
         return []
     font_path = font_path or default_font_path()
     font, upem, cmap = _load(font_path)
-    scale = _scale_for(font, upem, size_mm)
+    scale = _scale_for(font, upem, size_mm, em)
 
     glyph_set = font.getGlyphSet()
     hmtx = font['hmtx']
@@ -167,13 +217,14 @@ def outline(text: str, size_mm: float, font_path: str = '',
     return contours
 
 
-def advance_width(text: str, size_mm: float, font_path: str = '') -> float:
+def advance_width(text: str, size_mm: float, font_path: str = '',
+                  em: bool = False) -> float:
     """Largeur d'avance d'une ligne, sans la dessiner."""
     if not text:
         return 0.0
     font_path = font_path or default_font_path()
     font, upem, cmap = _load(font_path)
-    scale = _scale_for(font, upem, size_mm)
+    scale = _scale_for(font, upem, size_mm, em)
     hmtx = font['hmtx']
     total = 0.0
     for ch in text:

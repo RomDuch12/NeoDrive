@@ -27,6 +27,58 @@ class ValidationMessage:
         return f"{prefix} [{self.op_name}] {self.message}"
 
 
+def _nombre(valeur) -> float:
+    try:
+        return float(valeur or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def outil_trop_gros(op, tool_library: ToolLibrary) -> List[str]:
+    """Les formes intérieures plus étroites que l'outil qui les usine:
+    la commande ou le tracé ne peut pas les faire à la cote."""
+    from src.core.sim_cycles import _diametre_coupe
+    p = op.params or {}
+
+    def diametre(outil_id) -> float:
+        outil = tool_library.get_tool(outil_id) if outil_id else None
+        return _diametre_coupe(outil) if outil else 0.0
+
+    d = diametre(op.tool_id)
+    genre = op.operation_type
+    if genre == "trace":
+        from src.operations.trace import Trace
+        if d <= 0 or p.get('manual_seq'):
+            return []
+        perdus, total = Trace.contours_perdus(
+            dict(p, _diametre_outil=d), op.x, op.y, op.points)
+        if not perdus:
+            return []
+        return [f"{perdus} contour(s) sur {total} ne seront PAS usinés: "
+                f"l'outil Ø{d:g} n'y entre pas"]
+    tailles = []                        # (ce que c'est, cote, Ø outil)
+    if genre == "poche_rectangle" or (
+            genre == "decoupe_rectangle" and p.get('side') == "Inside"):
+        tailles.append(("largeur", min(_nombre(p.get('width_x')),
+                                       _nombre(p.get('width_y'))), d))
+    elif genre == "poche_cercle" or (
+            genre in ("decoupe_cercle", "helice")
+            and p.get('side', "Inside") == "Inside"):
+        tailles.append(("Ø", _nombre(p.get('diameter')), d))
+    elif genre == "percage_fraise":
+        trous = [_nombre(p.get('diameter'))]
+        if p.get('diametres_par_point') and op.points:
+            trous = [_nombre(pt.get('diameter')) or trous[0]
+                     for pt in op.points]
+        tailles.append(("Ø", min(trous), d))
+        if p.get('head_milling'):
+            tailles.append(("Ø de tête", _nombre(p.get('head_diameter')),
+                            diametre(p.get('head_tool_id')) or d))
+    return [f"Outil Ø{outil:g} plus gros que la forme ({nom} {cote:g})"
+            for nom, cote, outil in tailles
+            if 0 < cote < outil - 1e-6]
+
+
 def validate_program(program: ProgramModel,
                      tool_library: ToolLibrary) -> List[ValidationMessage]:
     """Exécute toutes les validations croisées.
@@ -81,6 +133,14 @@ def validate_program(program: ProgramModel,
                     ValidationMessage.WARN, i, op.name,
                     f"Profondeur {depth:.1f}mm > max outil "
                     f"{tool.max_depth:.1f}mm"))
+
+        # 3 bis. L'outil n'entre pas dans la forme
+        try:
+            for texte in outil_trop_gros(op, tool_library):
+                messages.append(ValidationMessage(
+                    ValidationMessage.WARN, i, op.name, texte))
+        except Exception:
+            pass                # (un paramètre illisible: dit plus bas)
 
         # 4. Ébavurage: outil ébav manquant
         if op.params.get('use_ebav', False):

@@ -1043,6 +1043,24 @@ def plan_gravure(contours: Sequence[Contour],
     return etapes
 
 
+#: (la dernière zone, sa marge, la zone élargie et préparée)
+_derniere_portee = (None, 0.0, None)
+
+
+def _portee(zone, marge: float):
+    """La zone élargie de `marge`, gardée pour les découpes suivantes:
+    un relief découpe chaque passage de son axe médian contre le même
+    dessin, et l'élargir à chacun prenait les trois quarts du calcul."""
+    global _derniere_portee
+    pour, de, large = _derniere_portee
+    if pour is not zone or de != marge:
+        import shapely
+        large = zone.buffer(max(0.0, marge), quad_segs=QUADRANTS)
+        shapely.prepare(large)
+        _derniere_portee = (zone, marge, large)
+    return large
+
+
 def decouper(contours: Sequence[Contour], zone,
              marge: float) -> List[Contour]:
     """Les morceaux des chemins qui passent à moins de `marge` de la
@@ -1056,7 +1074,7 @@ def decouper(contours: Sequence[Contour], zone,
     geo, _ops = _shapely()
     if zone is None or zone.is_empty:
         return []
-    portee = zone.buffer(max(0.0, marge), quad_segs=QUADRANTS)
+    portee = _portee(zone, marge)
     morceaux = []
     for contour in contours:
         if len(contour) < 2:
@@ -1078,7 +1096,7 @@ def decouper_3d(points: Sequence, zone, marge: float) -> List[List]:
     geo, _ops = _shapely()
     if zone is None or zone.is_empty or not points:
         return []
-    portee = zone.buffer(max(0.0, marge), quad_segs=QUADRANTS)
+    portee = _portee(zone, marge)
     import shapely
     xy = shapely.points([(p[0], p[1]) for p in points])
     dedans = shapely.intersects(portee, xy)
