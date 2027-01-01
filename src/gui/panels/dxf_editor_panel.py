@@ -1514,6 +1514,7 @@ class DxfEditorPanel(QWidget):
         barre.ferme.connect(self.fermer_import)
         barre.visibilite.connect(self._on_import_visible)
         barre.rouvrir_demande.connect(self.rouvrir_import)
+        barre.echelle_demandee.connect(self.mettre_import_a_l_echelle)
         self._barres_imports.append(barre)
         return barre
 
@@ -1554,6 +1555,8 @@ class DxfEditorPanel(QWidget):
         entree = {'nom': imp.get('nom', ''), 'chemin': imp['chemin']}
         if imp.get('reglages'):
             entree['reglages'] = dict(imp['reglages'])
+        if imp.get('echelle'):
+            entree['echelle'] = float(imp['echelle'])
         self._imports_fermes = ([entree] + [
             h for h in self._imports_fermes
             if h.get('chemin') != entree['chemin']])[:HISTORIQUE_MAX]
@@ -1592,17 +1595,9 @@ class DxfEditorPanel(QWidget):
             self.info_label.setText(f"{h['nom']}: fichier introuvable "
                                     f"({h['chemin']})")
             return False
-        if h['chemin'].lower().endswith('.dxf'):
-            self._append_dxf_file(h['chemin'])
-            return True
-        if h['chemin'].lower().endswith('.dwg'):
-            from src.io.vecteur import dwg
-            try:
-                self._append_dxf_file(dwg.vers_dxf(h['chemin']))
-            except dwg.DwgError as err:
-                self.info_label.setText(f"{h['nom']}: {err}")
-                return False
-            return True
+        if h['chemin'].lower().endswith(('.dxf', '.dwg')):
+            return self._relire_dessin(h['chemin'], h['nom'],
+                                       h.get('echelle', 1.0))
         # une image se retrace avec les réglages de son import
         rapport = self._charger_vectoriel(h['chemin'], ajouter=True,
                                           options=h.get('reglages'))
@@ -1610,6 +1605,84 @@ class DxfEditorPanel(QWidget):
         if est_piece_3d(h['chemin']):
             self.actualiser_3d()        # la pièce revient en volume
         return rapport is not None
+
+    def _relire_dessin(self, chemin: str, nom: str,
+                       echelle: float = 1.0) -> bool:
+        """Superpose un DXF ou un DWG déjà connu, à cette échelle; son
+        onglet garde son nom et son fichier (un DWG passe par un DXF
+        temporaire)."""
+        fichier = chemin
+        if chemin.lower().endswith('.dwg'):
+            from src.io.vecteur import dwg
+            try:
+                fichier = dwg.vers_dxf(chemin)
+            except dwg.DwgError as err:
+                self.info_label.setText(f"{nom}: {err}")
+                return False
+        try:
+            echelle = float(echelle)
+        except (TypeError, ValueError):
+            echelle = 1.0
+        if not self._append_dxf_file(fichier, echelle):
+            return False
+        imp = self.canvas._imports_dxf[-1]
+        imp['nom'], imp['chemin'] = nom, chemin
+        self.maj_onglets_imports()
+        return True
+
+    def mettre_import_a_l_echelle(self, cle: str, facteur: float) -> bool:
+        """Clic droit sur un onglet → Échelle: le fichier est relu à
+        cette échelle, à la place du précédent."""
+        import os
+        imp = next((i for i in self.canvas.imports_dxf()
+                    if i['cle'] == cle), None)
+        if imp is None or abs(
+                float(imp.get('echelle', 1.0)) - facteur) < 1e-9:
+            self.maj_onglets_imports()
+            return False
+        if not os.path.isfile(imp['chemin']):
+            self.info_label.setText(
+                f"{imp['nom']}: fichier introuvable ({imp['chemin']})")
+            return False
+        # l'ancien d'abord (ses trous n'écartent pas les nouveaux); un
+        # fichier devenu illisible le laisse dans les onglets fermés
+        self._pousser_ferme(imp)
+        self.canvas.retirer_import(cle)
+        if not self._relire_dessin(imp['chemin'], imp['nom'], facteur):
+            self.maj_onglets_imports()
+            return False
+        self.canvas.circles_detected.emit(self.canvas.get_detected_circles())
+        self.maj_onglets_imports()
+        neuf = self.canvas.imports_dxf()[-1]
+        self.canvas.selectionner_import(neuf['cle'])
+        self.canvas.fit_all()
+        self.info_label.setText(
+            f"{imp['nom']} relu à l'échelle × {facteur:.5g}"
+            f"{self._taille_import(neuf['cle'])}")
+        return True
+
+    def _taille_import(self, cle: str) -> str:
+        """« : 100.0 × 50.0 mm », l'emprise d'un import."""
+        from PySide6.QtCore import QRectF
+        boite = QRectF()
+        source = getattr(self.canvas, '_item_source', {})
+        for item in self.canvas._dxf_items:
+            if source.get(id(item)) == cle:
+                boite = boite.united(item.sceneBoundingRect())
+        if boite.isEmpty():
+            return ""
+        return f": {boite.width():.1f} × {boite.height():.1f} mm"
+
+    def _dire_unite(self) -> None:
+        """Le dernier fichier ouvert se déclare dans une autre unité:
+        le dire, avec le geste — sans toucher au dessin."""
+        imports = self.canvas.imports_dxf()
+        unite = imports[-1].get('unite') if imports else None
+        if unite:
+            self.info_label.setText(
+                f"⚠ Fichier déclaré en {unite[0]}, lu en mm"
+                f"{self._taille_import(imports[-1]['cle'])} — clic droit "
+                f"sur son onglet: Échelle · {self.info_label.text()}")
 
     def _on_import_choisi(self, cle: str) -> None:
         """Clic sur le nom d'un DXF importé: ses entités, sélectionnées.
@@ -1748,6 +1821,7 @@ class DxfEditorPanel(QWidget):
         self.maj_onglets_imports()
         self.info_label.setText(
             f"{os.path.basename(filepath)} — converti ({dwg.etat()})")
+        self._dire_unite()
         return rapport
 
     def _charger_vectoriel(self, filepath: str, ajouter: bool = False,
@@ -2181,6 +2255,7 @@ class DxfEditorPanel(QWidget):
             self.info_label.setText(f"Erreur: {str(e)[:50]}")
             return
         self.proposer_centrage(demander=ask)
+        self._dire_unite()
 
     #: au-delà de cet écart à l'origine (mm), on propose de centrer
     SEUIL_CENTRAGE = 0.5
@@ -2244,8 +2319,9 @@ class DxfEditorPanel(QWidget):
         if centrer:
             self._centrer_maintenant()
 
-    def _append_dxf_file(self, filepath: str):
-        """Superpose un DXF au dessin en place.
+    def _append_dxf_file(self, filepath: str,
+                         echelle: float = 1.0) -> bool:
+        """Superpose un DXF au dessin en place; rend vrai s'il est lu.
 
         Les entités et les centres déjà détectés — avec les Pz et Ø
         saisis dessus — sont conservés."""
@@ -2254,10 +2330,10 @@ class DxfEditorPanel(QWidget):
         # la scène (load_dxf effaçait tout, la liste seule était remise
         # — les entités d'avant disparaissaient de l'écran)
         try:
-            self.canvas.load_dxf(filepath, ajouter=True)
+            self.canvas.load_dxf(filepath, ajouter=True, echelle=echelle)
         except Exception as e:
             self.info_label.setText(f"Erreur: {str(e)[:50]}")
-            return
+            return False
         merged = self.canvas.get_detected_circles()
         self.canvas.circles_detected.emit(merged)
         self.maj_onglets_imports()
@@ -2267,6 +2343,8 @@ class DxfEditorPanel(QWidget):
             f"Ajouté: {os.path.basename(filepath)} — "
             f"{len(self.canvas._dxf_items)} entités, "
             f"{len(merged)} centres")
+        self._dire_unite()
+        return True
 
     def _scan_dxf_folder(self, dirpath: str, current_file: str = ""):
         """Scanne le dossier pour trouver tous les .dxf triés par nom."""

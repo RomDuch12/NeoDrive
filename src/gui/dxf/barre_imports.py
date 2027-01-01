@@ -51,6 +51,8 @@ class BarreImports(QTabBar):
     visibilite = Signal(str, bool)
     #: rouvrir l'onglet fermé n° k de l'historique (0: le dernier)
     rouvrir_demande = Signal(int)
+    #: (clé, facteur) — relire ce dessin à une autre échelle
+    echelle_demandee = Signal(str, float)
 
     _STYLE = """
         QTabBar::tab { background: #313244; color: #cdd6f4;
@@ -98,6 +100,7 @@ class BarreImports(QTabBar):
         'visible'}]. La barre se montre dès qu'il y a un import — ou un
         onglet fermé à rouvrir."""
         self.blockSignals(True)
+        self._imports = {str(i['cle']): i for i in imports}
         while self.count():
             self.removeTab(0)
         if self.pieces_d_abord:
@@ -193,9 +196,38 @@ class BarreImports(QTabBar):
             menu.addSeparator()
             menu.addAction("Sélectionner ses entités").triggered.connect(
                 lambda: self.choisi.emit(cle))
+            self._menu_echelle(menu, cle)
             menu.addAction("Fermer l'onglet").triggered.connect(
                 lambda: self.ferme.emit(cle))
         return menu
+
+    #: échelles proposées pour un DXF/DWG: (texte, facteur)
+    ECHELLES = (("Telle quelle (le fichier est en mm)", 1.0),
+                ("Fichier en pouces (× 25,4)", 25.4),
+                ("Fichier en centimètres (× 10)", 10.0),
+                ("Fichier en mètres (× 1000)", 1000.0),
+                ("Trop grand de pouces en mm (÷ 25,4)", 1 / 25.4))
+
+    def _menu_echelle(self, menu: QMenu, cle: str) -> None:
+        """« Échelle » d'un DXF ou d'un DWG: l'unité que le fichier
+        déclare est souvent fausse — c'est l'utilisateur qui dit."""
+        imp = getattr(self, '_imports', {}).get(cle) or {}
+        if not str(imp.get('chemin', '')).lower().endswith(
+                ('.dxf', '.dwg')):
+            return
+        actuelle = float(imp.get('echelle', 1.0))
+        declaree = (imp.get('unite') or (None, 0))[1]
+        sous = QMenu("Échelle", menu)
+        menu.addMenu(sous)
+        for texte, facteur in self.ECHELLES:
+            act = sous.addAction(
+                texte + (" — déclarée par le fichier"
+                         if abs(facteur - declaree) < 1e-9 else ""))
+            act.setCheckable(True)
+            act.setChecked(abs(facteur - actuelle) < 1e-9)
+            act.triggered.connect(
+                lambda _=False, f=facteur: self.echelle_demandee.emit(
+                    cle, f))
 
     def _menu(self, pos) -> None:
         self.menu_contextuel(self.tabAt(pos)).exec(self.mapToGlobal(pos))

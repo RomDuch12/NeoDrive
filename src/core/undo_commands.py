@@ -53,7 +53,8 @@ class AddOperationCommand(QUndoCommand):
             # pour que redo restaure l'état le plus récent.
             self._op_data = op.to_dict()
             self._op_data['points'] = copy.deepcopy(op.points)
-        self._program.remove_operation(idx)
+            self._program.remove_operation(idx)
+        # (sinon elle est déjà partie: ne pas ôter sa voisine)
 
 
 class RemoveOperationCommand(QUndoCommand):
@@ -75,7 +76,7 @@ class RemoveOperationCommand(QUndoCommand):
             # Re-snapshot avant suppression (voir AddOperationCommand)
             self._op_data = op.to_dict()
             self._op_points = copy.deepcopy(op.points)
-        self._program.remove_operation(idx)
+            self._program.remove_operation(idx)
 
     def undo(self):
         op = OperationInstance.from_dict(self._op_data)

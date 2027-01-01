@@ -1294,6 +1294,63 @@ class SimPlGenerator:
         return [d.split(':', 1)[0]
                 for d in self._user_variable_declarations()]
 
+    def _outils_employes(self) -> List[str]:
+        """Les outils des opérations actives, tarauds compris: un
+        taraudage prend l'outil de CHAQUE filet de ses points. Un M4 à
+        côté des M3 appelait un outil que ni l'en-tête ni la Tool List
+        n'annonçaient."""
+        ids = list(self.program.get_used_tool_ids())
+        cles = {id(t): tid for tid, t in self.tool_lib.tools.items()}
+        for op in self.program.operations:
+            if not op.enabled or op.operation_type != "taraudage":
+                continue
+            defaut = str(op.params.get('thread_name', '') or 'M3')
+            for filet in dict.fromkeys(
+                    pt.get('thread_type') or defaut for pt in op.points):
+                tid = cles.get(id(self._find_tool_for_thread(
+                    filet, op.tool_id)))
+                if tid and tid not in ids:
+                    ids.append(tid)
+        return ids
+
+    def _bpm_deux_outils(self, pts: list, params: dict) -> List[str]:
+        """BPM perçage + taraudage: tous les trous, UN changement
+        d'outil, tous les filets. Un point qui a son Pz est percé à CE
+        Pz — il l'était à celui de l'opération —, et le filet ne
+        descend pas plus bas que son trou (il garde le dépassement
+        réglé sur l'opération, s'il y en a un)."""
+        percage = float(params.get('depth', 10.0) or 0.0)
+        filet = float(params.get('tap_depth', 10.0) or 0.0)
+        en_plus = max(0.0, filet - percage)
+        lignes = []
+
+        def passe(titre, code):
+            lignes.append(f"    # ── {titre} ──")
+            for pt in pts:
+                p, pz = params, pt.get('depth')
+                nul = pz is not None and float(pz) == 0.0
+                if pz is not None:
+                    # Pz=0: la machine le refuse (décalage de 0,1)
+                    d = 0.1 if nul else float(pz)
+                    p = {**params, 'depth': d,
+                         'tap_depth': min(filet, d + en_plus)}
+                if nul:
+                    lignes.append("    ShiftWcsInc Z=0.1")
+                lignes.append(
+                    f"    SafeRapid X={pt['x']:.3f} "
+                    f"Y={pt['y']:.3f} Z={self._safe_rapid_z}")
+                lignes.append(code(p))
+                if nul:
+                    lignes.append("    ShiftWcsInc Z=-0.1")
+
+        passe("Pass 1: Outil principal", BPMOperation.generate_tool1_code)
+        entete = BPMOperation.generate_tool2_header(params)
+        if entete:
+            lignes.append("    # ── Changement outil taraudage ──")
+            lignes.append(entete)
+        passe("Pass 2: Taraudage", BPMOperation.generate_tool2_code)
+        return lignes
+
     def _tool_description_lines(self) -> List[str]:
         """Annotations @ ToolDescription @ de TOUS les outils
         employés — géométrie connue ou non —, plus celles réexportées
@@ -1301,7 +1358,7 @@ class SimPlGenerator:
         qu'on lit devant la machine pour vérifier le magasin."""
         out = []
         seen = set()
-        for tool_id in self.program.get_used_tool_ids():
+        for tool_id in self._outils_employes():
             tool = self.tool_lib.get_tool(tool_id)
             if not tool:
                 continue
@@ -1470,7 +1527,7 @@ class SimPlGenerator:
     def _build_tool_descriptions(self) -> str:
         """Construit la liste d'outils en commentaires (indentée).
         Inclut les outils des programmes SimPl externes appelés."""
-        used_tool_ids = self.program.get_used_tool_ids()
+        used_tool_ids = self._outils_employes()
         external_tools = self._collect_external_tools()
         if not used_tool_ids and not external_tools:
             return ""
@@ -2420,23 +2477,17 @@ class SimPlGenerator:
                 if tool2:
                     default_params['_tool2_article'] = tool2.article_nr
                     default_params['_tool2_name'] = tool2.name
-                    default_params['_tool2_rpm'] = tool2.rpm
+                    # (le facteur matière, comme pour l'outil 1)
+                    default_params['_tool2_rpm'] = int(
+                        tool2.rpm
+                        * self._expert.get('material_rpm_mult', 1.0))
+                    fm2 = self._expert.get('material_feed_mult', 1.0)
                     feed_parts = []
-                    if tool2.feed_finishing:
-                        feed_parts.append(
-                            f"finishing={tool2.feed_finishing}")
-                    if tool2.feed_approach:
-                        feed_parts.append(
-                            f"approach={tool2.feed_approach}")
-                    if tool2.feed_plunge:
-                        feed_parts.append(
-                            f"plunge={tool2.feed_plunge}")
-                    if tool2.feed_ramp:
-                        feed_parts.append(
-                            f"ramp={tool2.feed_ramp}")
-                    if tool2.feed_roughing:
-                        feed_parts.append(
-                            f"roughing={tool2.feed_roughing}")
+                    for cle in ('finishing', 'approach', 'plunge',
+                                'ramp', 'roughing'):
+                        v = getattr(tool2, f'feed_{cle}', 0)
+                        if v:
+                            feed_parts.append(f"{cle}={int(v * fm2)}")
                     default_params['_tool2_feeds'] = ' '.join(feed_parts)
 
         # ── Instances similaires dans le même sous-programme ──
@@ -2483,23 +2534,7 @@ class SimPlGenerator:
             lines.append(
                 f"    # Entraxe {entraxe:.1f} mm sur axe {axis}")
             if BPMOperation.is_dual_tool(default_params):
-                # Groupé: pass 1 tous les points, changement, pass 2
-                for pt in pts:
-                    lines.append(
-                        f"    SafeRapid X={pt['x']:.3f} "
-                        f"Y={pt['y']:.3f} Z={self._safe_rapid_z}")
-                    lines.append(
-                        BPMOperation.generate_tool1_code(default_params))
-                tool2_hdr = BPMOperation.generate_tool2_header(
-                    default_params)
-                if tool2_hdr:
-                    lines.append(tool2_hdr)
-                for pt in pts:
-                    lines.append(
-                        f"    SafeRapid X={pt['x']:.3f} "
-                        f"Y={pt['y']:.3f} Z={self._safe_rapid_z}")
-                    lines.append(
-                        BPMOperation.generate_tool2_code(default_params))
+                lines.extend(self._bpm_deux_outils(pts, default_params))
             else:
                 for pt in pts:
                     lines.append(
@@ -2510,27 +2545,8 @@ class SimPlGenerator:
         elif (op.operation_type == "bpm"
               and BPMOperation.is_dual_tool(default_params)
               and hasattr(op, 'points') and op.points):
-            # BPM dual-tool groupé: tous les Outil1, puis changement, puis tous les Outil2
-            lines.append("    # ── Pass 1: Outil principal ──")
-            for pt in op.points:
-                lines.append(
-                    f"    SafeRapid X={pt['x']:.3f} "
-                    f"Y={pt['y']:.3f} Z={self._safe_rapid_z}")
-                lines.append(
-                    BPMOperation.generate_tool1_code(default_params))
-            # Changement vers outil 2
-            tool2_hdr = BPMOperation.generate_tool2_header(default_params)
-            if tool2_hdr:
-                lines.append("    # ── Changement outil taraudage ──")
-                lines.append(tool2_hdr)
-            # Pass 2: taraudage sur tous les points
-            lines.append("    # ── Pass 2: Taraudage ──")
-            for pt in op.points:
-                lines.append(
-                    f"    SafeRapid X={pt['x']:.3f} "
-                    f"Y={pt['y']:.3f} Z={self._safe_rapid_z}")
-                lines.append(
-                    BPMOperation.generate_tool2_code(default_params))
+            lines.extend(
+                self._bpm_deux_outils(op.points, default_params))
         elif hasattr(op, 'points') and op.points:
             # Multi-point: boucle SafeRapid + opération pour chaque point
             for pt in op.points:
@@ -2767,8 +2783,8 @@ class SimPlGenerator:
             half = entraxe / 2.0
             thread_t = op.params.get('thread_type', 'M4')
             # Diamètre filet approximatif pour le calcul Pz ébavurage
-            thread_diam_map = {'M3': 3.0, 'M4': 4.0, 'M6': 6.0, 'M8': 8.0}
-            diam = thread_diam_map.get(thread_t, 4.0)
+            from src.operations.taraudage import THREAD_DIAMETER
+            diam = THREAD_DIAMETER.get(thread_t, 4.0)
             pz = ebav_prof if ebav_prof > 0 else 0.5 * diam + ebav_offset
             # Positions de base (2 trous symétriques)
             if axis == 'X':
@@ -2949,6 +2965,10 @@ class SimPlGenerator:
         lignes = code.split("\n")
         for i, ln in enumerate(lignes):
             stripped = ln.lstrip()
+            if stripped.startswith("Tool type="):
+                # l'outil neuf arrive du magasin: son premier trajet
+                # dégage d'abord, comme au début d'un sous-programme
+                seen_first = False
             if stripped.startswith("SafeRapid") and \
                     SimPlGenerator._outil_reste_bas(lignes, i):
                 # l'outil est resté au fond (une hélice est un

@@ -246,6 +246,9 @@ class DxfCanvas(QGraphicsView):
         self._grid_items: List[QGraphicsItem] = []
         # Métadonnées par item (pour sélection et détection)
         self._item_metadata: Dict[int, Dict] = {}  # id(item) → metadata
+        # Les centres de plus qu'un item porte: un tracé fusionné (gros
+        # DXF) ou le témoin d'une pièce STEP en a plusieurs
+        self._centres_en_plus: Dict[int, List[Dict]] = {}
         # Calques: chaque entité de _dxf_items est taguée par source.
         # 'dxf' = fichier importé, 'drawn' = dessin interne,
         # 'smb' = symbole importé. (Les overlays d'opération ont leur
@@ -394,9 +397,7 @@ class DxfCanvas(QGraphicsView):
         source = getattr(self, '_item_source', {})
         imp = next((i for i in getattr(self, '_imports_dxf', [])
                     if i['cle'] == cle), None)
-        for c in (imp or {}).get('cercles', []):
-            if c in self._detected_circles:
-                self._detected_circles.remove(c)
+        partis = list((imp or {}).get('cercles', []))
         if (imp or {}).get('genre') == 'step' and (
                 imp.get('source_3d') is None
                 or imp.get('source_3d') is self._source_3d):
@@ -405,6 +406,7 @@ class DxfCanvas(QGraphicsView):
                       if i['cle'] != cle and i.get('source_3d')]
             self._source_3d = autres[-1]['source_3d'] if autres else None
         garde, n = [], 0
+        croix = set()
         for item in self._dxf_items:
             if source.get(id(item)) == cle:
                 try:
@@ -415,23 +417,60 @@ class DxfCanvas(QGraphicsView):
                 self._item_layer.pop(id(item), None)
                 if item in self._selected_items:
                     self._selected_items.remove(item)
-                centre = self._item_metadata.pop(id(item), None)
-                if centre is not None and centre in self._detected_circles:
-                    self._detected_circles.remove(centre)
+                partis += self._centres_lies(item)
+                self._item_metadata.pop(id(item), None)
+                self._centres_en_plus.pop(id(item), None)
+                for compagnon in self._attaches.pop(id(item), []):
+                    croix.add(id(compagnon))
+                    try:
+                        self._scene.removeItem(compagnon)
+                    except RuntimeError:
+                        pass
                 n += 1
             else:
                 garde.append(item)
         self._dxf_items = garde
+        self._oter_centres(partis)
+        self._center_markers = [m for m in self._center_markers
+                                if id(m) not in croix]
         self._imports_dxf = [i for i in getattr(self, '_imports_dxf', [])
                              if i['cle'] != cle]
         self.circles_detected.emit(self._detected_circles)
         self.viewport().update()
         return n
 
-    def load_dxf(self, filepath: str, ajouter: bool = False):
-        """Charge et affiche un fichier DXF. `ajouter`: superposé au
-        dessin en place (ses entités, ses centres et leurs Pz/Ø
-        restent), son propre onglet de calque."""
+    #: unités déclarées par un DXF ($INSUNITS) qui ne sont pas le mm:
+    #: (nom, millimètres) — ce qu'on signale et propose, sans l'appliquer
+    UNITES_DXF = {1: ("pouces", 25.4), 2: ("pieds", 304.8),
+                  5: ("centimètres", 10.0), 6: ("mètres", 1000.0)}
+
+    def _unite_declaree(self, doc, items) -> Optional[tuple]:
+        """(nom, facteur) si le fichier se dit dans une autre unité que
+        le mm. « Mètres » est l'en-tête par défaut de bien des
+        exportateurs, sur des dessins en mm: il ne compte que si la
+        pièce ferait moins de 2 mm."""
+        try:
+            code = int(doc.header.get('$INSUNITS', 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        unite = self.UNITES_DXF.get(code)
+        if unite is None or not items:
+            return None
+        if code == 6:
+            boite = QRectF()
+            for item in items:
+                boite = boite.united(item.sceneBoundingRect())
+            if max(boite.width(), boite.height()) >= 2.0:
+                return None
+        return unite
+
+    def load_dxf(self, filepath: str, ajouter: bool = False,
+                 echelle: float = 1.0):
+        """Charge et affiche un fichier DXF, lu en millimètres.
+        `ajouter`: superposé au dessin en place (ses entités, ses
+        centres et leurs Pz/Ø restent), son propre onglet de calque.
+        `echelle`: multiplie le dessin (25,4 pour un fichier en
+        pouces)."""
         import os as _os
         _load_ezdxf()
         try:
@@ -464,6 +503,9 @@ class DxfCanvas(QGraphicsView):
         # Expanser les blocs INSERT en entités monde (les perçages des
         # DXF réels sont très souvent dans des blocs)
         entities = list(self._iter_entities(msp))
+        if abs(echelle - 1.0) > 1e-12:
+            from ezdxf import transform as _transform
+            _transform.scale_uniform(entities, float(echelle))
 
         # ── Gros fichier: progression + annulation + rendu par lots ──
         progress = None
@@ -479,8 +521,11 @@ class DxfCanvas(QGraphicsView):
 
         merge_mode = len(entities) > self._MERGE_THRESHOLD
         cancelled = False
+        # {id(entité): item qui la montre}: son centre le suivra
+        item_de = {}
         if merge_mode:
-            cancelled = self._render_entities_merged(entities, progress)
+            cancelled = self._render_entities_merged(entities, progress,
+                                                     item_de)
         else:
             self.setUpdatesEnabled(False)
             try:
@@ -488,6 +533,7 @@ class DxfCanvas(QGraphicsView):
                     item = self._render_entity(entity)
                     if item:
                         self._register_item(item, 'dxf')
+                        item_de[id(entity)] = item
                     if progress is not None and i % 200 == 0:
                         progress.setValue(i)
                         from PySide6.QtWidgets import QApplication
@@ -500,15 +546,13 @@ class DxfCanvas(QGraphicsView):
                 self.setUpdatesEnabled(True)
 
         # Détection des centres de cercles/arcs (blocs inclus)
-        self._detect_centers(entities)
+        self._detect_centers(entities, item_de)
         if avant is not None:
             # ce qui était là reste, avec ses centres et leurs Pz/Ø
             anciens, cercles, meta = avant
-            connus = {(round(c.get('x', 0), 3), round(c.get('y', 0), 3))
-                      for c in cercles}
+            connus = set(map(self._cle_centre, cercles))
             nouveaux = [c for c in self._detected_circles
-                        if (round(c.get('x', 0), 3),
-                            round(c.get('y', 0), 3)) not in connus]
+                        if self._cle_centre(c) not in connus]
             self._detected_circles = cercles + nouveaux
             meta.update(self._item_metadata)
             self._item_metadata = meta
@@ -519,6 +563,14 @@ class DxfCanvas(QGraphicsView):
         self._imports_dxf.append({'cle': cle_import,
                                   'nom': _os.path.basename(filepath),
                                   'chemin': filepath, 'visible': True})
+        entree = self._imports_dxf[-1]
+        if abs(echelle - 1.0) > 1e-12:
+            entree['echelle'] = float(echelle)
+        else:
+            unite = self._unite_declaree(
+                doc, [i for i in self._dxf_items if id(i) not in deja])
+            if unite:
+                entree['unite'] = unite
         if progress is not None:
             progress.setValue(progress.maximum())
         if cancelled:
@@ -565,7 +617,7 @@ class DxfCanvas(QGraphicsView):
 
     def clear_layer(self, layer: str):
         """Supprime toutes les entités d'un calque."""
-        keep = []
+        keep, partis = [], []
         for item in self._dxf_items:
             if self._item_layer.get(id(item), 'dxf') == layer:
                 self._scene.removeItem(item)
@@ -573,12 +625,13 @@ class DxfCanvas(QGraphicsView):
                 if item in self._selected_items:
                     self._selected_items.remove(item)
                 # Retirer le centre détecté associé
-                center = self._item_metadata.pop(id(item), None)
-                if center is not None and center in self._detected_circles:
-                    self._detected_circles.remove(center)
+                partis += self._centres_lies(item)
+                self._item_metadata.pop(id(item), None)
+                self._centres_en_plus.pop(id(item), None)
             else:
                 keep.append(item)
         self._dxf_items = keep
+        self._oter_centres(partis)
         self.selection_changed.emit(len(self._selected_items))
         self.circles_detected.emit(self._detected_circles)
 
@@ -590,6 +643,8 @@ class DxfCanvas(QGraphicsView):
         self._selected_items.clear()
         self._original_pens.clear()
         self._item_metadata.clear()
+        self._centres_en_plus.clear()
+        self._attaches.clear()
         self._item_layer.clear()
         self._item_source = {}
         self._imports_dxf = []
@@ -2550,7 +2605,8 @@ class DxfCanvas(QGraphicsView):
     # (des dizaines de milliers de QGraphicsItems rendent Qt inutilisable)
     _MERGE_THRESHOLD = 4000
 
-    def _render_entities_merged(self, entities, progress=None) -> bool:
+    def _render_entities_merged(self, entities, progress=None,
+                                item_de: dict = None) -> bool:
         """MODE PERFORMANCE (gros DXF): fusionne les entités en un
         QPainterPath par couleur — quelques items au lieu de dizaines
         de milliers. La sélection individuelle d'entités est alors
@@ -2558,6 +2614,7 @@ class DxfCanvas(QGraphicsView):
         Retourne True si l'utilisateur a annulé."""
         from PySide6.QtWidgets import QApplication
         paths: Dict[str, QPainterPath] = {}
+        couleur_de = {}
         cancelled = False
         for i, entity in enumerate(entities):
             color = self._get_entity_color(entity).name()
@@ -2569,17 +2626,23 @@ class DxfCanvas(QGraphicsView):
                 self._entity_to_path(entity, path)
             except Exception:
                 pass
+            couleur_de[id(entity)] = color
             if progress is not None and i % 500 == 0:
                 progress.setValue(i)
                 QApplication.processEvents()
                 if progress.wasCanceled():
                     cancelled = True
                     break
+        traces = {}
         for color, path in paths.items():
             if path.isEmpty():
                 continue
             item = self._scene.addPath(path, QPen(QColor(color), 0.2))
             self._register_item(item, 'dxf')
+            traces[color] = item
+        if item_de is not None:
+            item_de.update((e, traces[c]) for e, c in couleur_de.items()
+                           if c in traces)
         self._extend_scene_rect()
         self.entity_info.emit(
             f"Mode performance: {len(entities)} entités fusionnées "
@@ -2989,8 +3052,11 @@ class DxfCanvas(QGraphicsView):
 
     # ──── Détection de centres ────
 
-    def _detect_centers(self, msp):
-        """Détecte les centres de TOUTES les entités avec score de circularité."""
+    def _detect_centers(self, msp, item_de: dict = None):
+        """Détecte les centres de TOUTES les entités avec score de
+        circularité. `item_de` ({id(entité): item}): chaque centre est
+        lié à l'item dont il vient, et le suit."""
+        item_de = item_de or {}
         self._detected_circles.clear()
         self._item_metadata.clear()
         marker_pen = QPen(QColor("#f38ba8"), 0.15)
@@ -3112,10 +3178,13 @@ class DxfCanvas(QGraphicsView):
                 continue
 
             if cx is not None:
-                self._detected_circles.append({
+                centre = {
                     'x': cx, 'y': cy, 'radius': radius,
                     'circularity': circularity, 'entity_type': etype
-                })
+                }
+                self._detected_circles.append(centre)
+                item = item_de.get(id(entity))
+                self._lier_centre(item, centre)
                 # Marqueur visuel (créé pour tout centre circulaire,
                 # visibilité pilotée par le toggle 'Centres')
                 if circularity > 0:
@@ -3131,52 +3200,61 @@ class DxfCanvas(QGraphicsView):
                         marker_size * 1.2, marker_size * 1.2, marker_pen)
                     for m in (line1, line2, circ):
                         m.setVisible(self._centers_visible)
+                        m.setData(0, 'marqueur_centre')
                     self._center_markers.extend([line1, line2, circ])
+                    self.attacher(item, line1, line2, circ)
 
-        # Stocker les métadonnées pour chaque item DXF rendu
-        self._rebuild_item_metadata()
+    # ── Un centre et l'entité dont il vient ──
+    #
+    # Le lien se fait à la création, entité par entité. Il se devinait
+    # au plus proche: un perçage et son lamage, concentriques, tombaient
+    # sur la MÊME fiche — déplacée deux fois quand on déplaçait les deux,
+    # pendant que l'autre restait sur place.
 
-    def _rebuild_item_metadata(self):
-        """Associe chaque item DXF rendu à ses métadonnées (centre,
-        circularité). Grille spatiale: O(n) au lieu du produit
-        items × centres (quadratique — intenable sur les gros DXF)."""
-        self._item_metadata.clear()
-        if not self._detected_circles:
+    def _lier_centre(self, item, centre: dict) -> None:
+        """Ce centre appartient à cet item (qui peut en avoir d'autres)."""
+        if item is None:
             return
-        cell = 10.0
-        grid: Dict[tuple, list] = {}
-        for center in self._detected_circles:
-            key = (int(center['x'] // cell), int(center['y'] // cell))
-            grid.setdefault(key, []).append(center)
+        if id(item) in self._item_metadata:
+            self._centres_en_plus.setdefault(id(item), []).append(centre)
+        else:
+            self._item_metadata[id(item)] = centre
 
-        for item in self._dxf_items:
-            rect = item.sceneBoundingRect()
-            cx = rect.center().x()
-            cy = -rect.center().y()  # Y inversé
-            r = max(rect.width(), rect.height()) / 2
-            max_dist = max(r * 2, 5)
-            best = None
-            best_dist = max_dist
-            kx, ky = int(cx // cell), int(cy // cell)
-            # Borne: un item géant (path fusionné) ne doit pas
-            # parcourir des milliers de cellules
-            reach = min(int(max_dist // cell) + 1, 20)
-            for gx in range(kx - reach, kx + reach + 1):
-                for gy in range(ky - reach, ky + reach + 1):
-                    for center in grid.get((gx, gy), ()):
-                        dist = math.hypot(center['x'] - cx,
-                                          center['y'] - cy)
-                        if dist < best_dist:
-                            best_dist = dist
-                            best = center
-            # Cohérence taille/position: un item beaucoup plus grand
-            # que le cercle (ex: TEXTE voisin) ne doit PAS hériter du
-            # centre — sinon il serait exporté comme un cercle
-            if best is not None:
-                radius = max(float(best.get('radius', 0) or 0), 0.5)
-                if (best_dist <= max(radius * 1.5, 2.5)
-                        and r <= radius * 3 + 2):
-                    self._item_metadata[id(item)] = best
+    def _centres_lies(self, item) -> List[Dict]:
+        """Tous les centres de cet item."""
+        premier = self._item_metadata.get(id(item))
+        return (([] if premier is None else [premier])
+                + self._centres_en_plus.get(id(item), []))
+
+    def _oter_centres(self, centres) -> int:
+        """Retire CES centres de la liste (pas un jumeau de même cote).
+        D'un coup: un gros DXF en a des dizaines de milliers."""
+        partis = {id(c) for c in centres}
+        if not partis:
+            return 0
+        avant = len(self._detected_circles)
+        # sur place: d'autres tiennent la même liste
+        self._detected_circles[:] = [c for c in self._detected_circles
+                                     if id(c) not in partis]
+        return avant - len(self._detected_circles)
+
+    def _remettre_centres(self, centres) -> int:
+        """Rend des centres retirés, sauf ceux qui y sont déjà."""
+        la = {id(c) for c in self._detected_circles}
+        n = 0
+        for c in centres:
+            if id(c) not in la:
+                la.add(id(c))
+                self._detected_circles.append(c)
+                n += 1
+        return n
+
+    @staticmethod
+    def _cle_centre(c: dict) -> tuple:
+        """Deux centres de même clé sont le même trou: place ET rayon (un
+        lamage et son perçage n'en font pas un)."""
+        return (round(c.get('x', 0), 3), round(c.get('y', 0), 3),
+                round(float(c.get('radius', 0) or 0), 3))
 
     def detect_centers_manual(self):
         """Relance la détection de centres et émet le signal."""
@@ -3225,7 +3303,7 @@ class DxfCanvas(QGraphicsView):
         deja = set(map(id, self._dxf_items))
         couleur = QColor("#cdd6f4")
         stylo = QPen(couleur, 0.2)
-        polylignes = []
+        polylignes, porteurs = [], []
         premier = None
         for nom, tracés in calques.items():
             for trace in tracés:
@@ -3236,6 +3314,7 @@ class DxfCanvas(QGraphicsView):
                     self._chemin_vecteur(trace), stylo)
                 item.setData(0, nom)
                 self._register_item(item, 'dxf')
+                porteurs.append(item)
                 premier = premier or item
         from src.io.vecteur import est_piece_3d as _piece_3d
         source_piece = None
@@ -3248,7 +3327,7 @@ class DxfCanvas(QGraphicsView):
             source_piece = {'chemin': str(filepath), 'repere': premier,
                             'pos0': QPointF(premier.pos())}
             self._source_3d = source_piece
-        self._detecter_depuis_polylignes(polylignes)
+        liens = self._detecter_depuis_polylignes(polylignes, porteurs)
         trous = getattr(rapport, 'trous', None)
         if trous is not None:
             # Un STEP DIT où sont ses trous (cylindres qui font le
@@ -3264,6 +3343,17 @@ class DxfCanvas(QGraphicsView):
                 'pz_depart': t.get('pz_depart', 0.0),
                 'fraisure': t.get('fraisure'),
             } for t in trous]
+            # chaque trou suit le cercle qui le dessine; à défaut, la
+            # pièce (son entité témoin)
+            ronds = liens
+            liens = []
+            for c in self._detected_circles:
+                proches = [
+                    (abs(r['radius'] - c['radius']), i)
+                    for i, (_it, r) in enumerate(ronds)
+                    if math.hypot(r['x'] - c['x'], r['y'] - c['y']) < 0.05]
+                liens.append((ronds[min(proches)[1]][0] if proches
+                              else premier, c))
         # son onglet: ses entités et ses centres savent d'où ils viennent
         cles = {i['cle'] for i in self._imports_dxf}
         etape = _piece_3d(filepath)
@@ -3276,12 +3366,12 @@ class DxfCanvas(QGraphicsView):
         for item in self._dxf_items:
             if id(item) not in deja:
                 self._item_source[id(item)] = cle_import
-        connus = {(round(c.get('x', 0), 3), round(c.get('y', 0), 3))
-                  for c in cercles_avant}
+        for item, centre in liens:
+            self._lier_centre(item, centre)
+        connus = set(map(self._cle_centre, cercles_avant))
         # (la détection a vidé la liste: elle ne tient que ce fichier)
         nouveaux = [c for c in self._detected_circles
-                    if (round(c.get('x', 0), 3), round(c.get('y', 0), 3))
-                    not in connus]
+                    if self._cle_centre(c) not in connus]
         self._detected_circles = cercles_avant + nouveaux
         entree = {
             'cle': cle_import, 'nom': _os.path.basename(str(filepath)),
@@ -3332,14 +3422,17 @@ class DxfCanvas(QGraphicsView):
                 out.closeSubpath()
         return out
 
-    def _detecter_depuis_polylignes(self, polylignes: list) -> None:
+    def _detecter_depuis_polylignes(self, polylignes: list,
+                                    porteurs=()) -> list:
         """Centres et rectangles d'un dessin sans entités.
 
         Un PDF ou un SVG ne dit pas « ceci est un cercle »: il donne
         des tracés. On les mesure — c'est la même mesure que sur une
-        polyligne DXF aplatie."""
+        polyligne DXF aplatie. `porteurs`: l'item de chaque tracé;
+        rend [(item, centre)]."""
         self._detected_circles.clear()
-        for points in polylignes:
+        liens = []
+        for rang, points in enumerate(polylignes):
             if len(points) < 8:
                 continue
             ferme = (abs(points[0][0] - points[-1][0]) < 1e-6
@@ -3374,6 +3467,9 @@ class DxfCanvas(QGraphicsView):
                 'circularity': circularite,
                 'entity_type': 'POLYLIGNE',
             })
+            if rang < len(porteurs):
+                liens.append((porteurs[rang], self._detected_circles[-1]))
+        return liens
 
     # ── Annotations ──
 
@@ -3907,6 +4003,7 @@ class DxfCanvas(QGraphicsView):
             self._dxf_items.remove(item)
             self._item_layer.pop(id(item), None)
             self._item_metadata.pop(id(item), None)
+            self._centres_en_plus.pop(id(item), None)
             self._attaches.pop(id(item), None)
             self._oublier_des_groupes(item)
             if item in self._selected_items:
@@ -4155,23 +4252,37 @@ class DxfCanvas(QGraphicsView):
             except RuntimeError:
                 continue
             n += 1
-            marque = self._item_metadata.get(id(item))
-            if marque is None or 'x' not in marque or 'y' not in marque:
+
+            def image(px, py):
+                x, y = (px - cx) * fx, (py - cy) * fy
+                return (cx + x * math.cos(a) - y * math.sin(a),
+                        cy + x * math.sin(a) + y * math.cos(a))
+
+            dx = dy = None
+            centres = [m for m in self._centres_lies(item)
+                       if 'x' in m and 'y' in m]
+            for marque in centres:
+                nx_, ny_ = image(marque['x'], marque['y'])
+                if dx is None:
+                    dx, dy = nx_ - marque['x'], ny_ - marque['y']
+                marque['x'], marque['y'] = nx_, ny_
+                ax, ay = abs(fx), abs(fy)
+                if marque.get('radius') and (ax, ay) != (1.0, 1.0):
+                    marque['radius'] *= math.sqrt(ax * ay)
+                    if abs(ax - ay) > 1e-9 and marque.get('circularity'):
+                        marque['circularity'] *= min(ax, ay) / max(ax, ay)
+            if dx is None:
                 continue
-            x, y = (marque['x'] - cx) * fx, (marque['y'] - cy) * fy
-            nx_ = cx + x * math.cos(a) - y * math.sin(a)
-            ny_ = cy + x * math.sin(a) + y * math.cos(a)
-            dx, dy = nx_ - marque['x'], ny_ - marque['y']
-            marque['x'], marque['y'] = nx_, ny_
-            ax, ay = abs(fx), abs(fy)
-            if marque.get('radius') and (ax, ay) != (1.0, 1.0):
-                marque['radius'] *= math.sqrt(ax * ay)
-                if abs(ax - ay) > 1e-9 and marque.get('circularity'):
-                    marque['circularity'] *= min(ax, ay) / max(ax, ay)
             # la marque du centre reste sur le centre
             for compagnon in self._attaches.get(id(item), []):
                 try:
-                    compagnon.moveBy(dx, -dy)
+                    if len(centres) > 1:
+                        # plusieurs centres: chaque croix va au sien
+                        m = compagnon.sceneBoundingRect().center()
+                        px, py = image(m.x(), -m.y())
+                        compagnon.moveBy(px - m.x(), -py - m.y())
+                    else:
+                        compagnon.moveBy(dx, -dy)
                 except RuntimeError:
                     continue
         if n:
@@ -4198,22 +4309,21 @@ class DxfCanvas(QGraphicsView):
                 vus.add(id(it))
                 try:
                     etats.append((it, it.pos(), it.transform(),
-                                  dict(self._item_metadata.get(id(it))
-                                       or {})))
+                                  [dict(c) for c in
+                                   self._centres_lies(it)]))
                 except RuntimeError:
                     continue
         return etats
 
     def _poser_places(self, etats) -> None:
         """Remet des entités comme `_places_de` les a notées."""
-        for it, pos, transformation, centre in etats:
+        for it, pos, transformation, centres in etats:
             try:
                 it.setPos(pos)
                 it.setTransform(transformation)
             except RuntimeError:
                 continue
-            marque = self._item_metadata.get(id(it))
-            if marque is not None and centre:
+            for marque, centre in zip(self._centres_lies(it), centres):
                 marque.update(centre)
         self._place_changee()
 
@@ -5189,10 +5299,12 @@ class DxfCanvas(QGraphicsView):
 
         Le tracé à la main s'annule par le même chemin que la touche
         Suppr: une seule machinerie, éprouvée."""
-        removed_center = False
+        presents = {id(c) for c in self._detected_circles}
+        partis = []
         lot = []
         a_effacer = []
         vus = set()
+        au_dessin = set(map(id, self._dxf_items))
         for item in items:
             for candidat in [item] + self._attaches.get(id(item), []):
                 if id(candidat) in vus:
@@ -5207,11 +5319,7 @@ class DxfCanvas(QGraphicsView):
         for item in a_effacer:
             iid = id(item)
             pen = self._original_pens.pop(iid, None)
-            was_in_dxf = item in self._dxf_items
-            if was_in_dxf:
-                self._dxf_items.remove(item)
-            if item in self._center_markers:
-                self._center_markers.remove(item)
+            was_in_dxf = iid in au_dessin
             groupe = groupes_avant.get(iid, "")
             self._oublier_des_groupes(item)
             try:
@@ -5221,18 +5329,21 @@ class DxfCanvas(QGraphicsView):
                 continue      # objet déjà détruit: rien à défaire
             # Retirer le centre détecté associé (restauré par undo)
             center = self._item_metadata.get(iid)
-            if center is not None and center in self._detected_circles:
-                self._detected_circles.remove(center)
-                removed_center = True
+            if center is not None and id(center) in presents:
+                partis.append(center)
             else:
-                # déjà parti avec un autre arc du même cercle: ce n'est
-                # pas à cette suppression de le rendre
+                # déjà retiré de la liste: ce n'est pas à cette
+                # suppression de le rendre
                 center = None
+            partis += self._centres_en_plus.get(iid, [])
             layer = self._item_layer.pop(iid, 'dxf')
             attaches = self._attaches.pop(iid, [])
             lot.append((item, pen, was_in_dxf, center, layer,
                         attaches, groupe))
-        if removed_center:
+        self._dxf_items = [i for i in self._dxf_items if id(i) not in vus]
+        self._center_markers = [m for m in self._center_markers
+                                if id(m) not in vus]
+        if self._oter_centres(partis):
             self.circles_detected.emit(self._detected_circles)
         return lot
 
@@ -5241,7 +5352,7 @@ class DxfCanvas(QGraphicsView):
 
         Miroir de `_restaurer_lot`: retire les entités de la scène et
         des index, ré-oublie centres et groupes."""
-        centre_retire = False
+        partis = []
         for entree in lot:
             (item, pen, was_in_dxf, center, layer, attaches,
              groupe) = (entree + ("",))[:7]
@@ -5255,10 +5366,10 @@ class DxfCanvas(QGraphicsView):
                 self._dxf_items.remove(item)
             if item in self._center_markers:
                 self._center_markers.remove(item)
-            if center is not None and center in self._detected_circles:
-                self._detected_circles.remove(center)
-                centre_retire = True
-        if centre_retire:
+            if center is not None:
+                partis.append(center)
+            partis += self._centres_en_plus.get(id(item), [])
+        if self._oter_centres(partis):
             self.circles_detected.emit(self._detected_circles)
         self._selected_items.clear()
         self._scene.clearSelection()
@@ -5269,7 +5380,7 @@ class DxfCanvas(QGraphicsView):
         # Les anciennes entrées étaient un tuple par entité
         if not isinstance(lot, list):
             lot = [lot]
-        centre_rendu = False
+        rendus = []
         groupes_rendus = {}
         for entree in lot:
             # Les lots d'avant les groupes n'ont que six champs
@@ -5289,10 +5400,9 @@ class DxfCanvas(QGraphicsView):
                 item.setPen(pen)
             if was_in_dxf:
                 self._register_item(item, layer)
-            if (center is not None
-                    and center not in self._detected_circles):
-                self._detected_circles.append(center)
-                centre_rendu = True
+            if center is not None:
+                rendus.append(center)
+            rendus += self._centres_en_plus.get(id(item), [])
             if item.data(0) == 'marqueur_centre':
                 self._center_markers.append(item)
         # Un groupe défait par la suppression se refait: rendre les
@@ -5302,7 +5412,7 @@ class DxfCanvas(QGraphicsView):
                 self._groupes[cle] = membres
                 for membre in membres:
                     self._groupe_de[id(membre)] = cle
-        if centre_rendu:
+        if self._remettre_centres(rendus):
             self.circles_detected.emit(self._detected_circles)
         self.entity_info.emit(
             f"{len(lot)} entité(s) rendue(s)")
@@ -7167,8 +7277,7 @@ class DxfCanvas(QGraphicsView):
                                      compagnon.pos().y() + dy)
                 except RuntimeError:
                     continue
-            centre = self._item_metadata.get(id(item))
-            if centre is not None:
+            for centre in self._centres_lies(item):
                 centre['x'] += dx
                 centre['y'] -= dy      # la scène a Y vers le bas
                 centres_bouges = True

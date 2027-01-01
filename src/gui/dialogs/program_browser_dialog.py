@@ -22,6 +22,8 @@ class ProgramBrowserDialog(QDialog):
     def __init__(self, programs_dir: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Programmes enregistrés")
+        #: [(ancien chemin, nouveau)] des rangements faits ici
+        self.deplacements = []
         self.resize(700, 500)
         self.programs_dir = programs_dir
         self.selected_filepath: Optional[str] = None
@@ -189,7 +191,12 @@ class ProgramBrowserDialog(QDialog):
             name, ok = QInputDialog.getText(
                 self, "Renommer le groupe", "Nouveau nom:",
                 text=group)
-            if ok and pl.rename_group(self.programs_dir, group, name):
+            nouveau = (pl.rename_group(self.programs_dir, group, name)
+                       if ok else "")
+            if nouveau:
+                self._noter_deplacement(
+                    pl.group_dir(self.programs_dir, group),
+                    pl.group_dir(self.programs_dir, nouveau))
                 self._refresh_groups()
                 self._refresh_programs()
 
@@ -221,13 +228,42 @@ class ProgramBrowserDialog(QDialog):
             group = actions[chosen]
         else:
             return
+        self._deplacer_vers(path, group)
+
+    def _deplacer_vers(self, path: str, group: str) -> None:
+        """Range un programme dans un groupe."""
+        from src.io import program_library as pl
         try:
-            pl.move_to_group(self.programs_dir, path, group)
+            arrivee = pl.move_to_group(self.programs_dir, path, group)
         except OSError as e:
             QMessageBox.warning(self, "Déplacer", str(e))
             return
+        self._noter_deplacement(path, arrivee)
         self._refresh_groups()
         self._refresh_programs()
+
+    def _noter_deplacement(self, ancien: str, nouveau: str) -> None:
+        """Un fichier (ou le dossier d'un groupe) a changé de place. Le
+        programme choisi suit — « Ouvrir » cherchait l'ancien chemin —,
+        et les onglets ouverts le sauront (`nouveau_chemin`): leur
+        Ctrl+S recréait un double à l'ancienne place."""
+        self.deplacements.append((ancien, nouveau))
+        if self.selected_filepath:
+            self.selected_filepath = self.nouveau_chemin(
+                self.selected_filepath, self.deplacements[-1:])
+
+    def nouveau_chemin(self, chemin: str, deplacements=None) -> str:
+        """Où se trouve maintenant un fichier, après les rangements
+        faits dans cette fenêtre."""
+        cle = lambda c: os.path.normcase(os.path.abspath(c))
+        for ancien, nouveau in (self.deplacements if deplacements is None
+                                else deplacements):
+            if cle(chemin) == cle(ancien):
+                chemin = nouveau
+            elif cle(chemin).startswith(cle(ancien) + os.sep):
+                chemin = os.path.join(
+                    nouveau, os.path.relpath(chemin, ancien))
+        return chemin
 
     def _populate_list(self, list_widget: QListWidget, pattern: str):
         files = glob.glob(os.path.join(self.programs_dir, pattern))

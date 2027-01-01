@@ -1060,23 +1060,21 @@ class DathreadPointsWidget(QWidget):
             "", "Fichiers CSV (*.csv *.txt);;Tous (*)")
         if not filepath:
             return
+        from src.core.points_csv import lire_fichier
         try:
-            with open(filepath, 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-                    parts = line.replace(',', ';').split(';')
-                    if len(parts) >= 2:
-                        try:
-                            x = float(parts[0].strip())
-                            y = float(parts[1].strip())
-                            self.add_point(x, y)
-                        except ValueError:
-                            continue
-        except Exception:
-            pass
+            points, perdues = lire_fichier(filepath)
+        except OSError as exc:
+            self._pts_info.setText(f"⚠ CSV illisible: {exc.strerror}")
+            return
+        # d'un coup: le formulaire se refait une fois, pas à chaque point
+        self.add_points(points)
         self._update_info()
+        if not points:
+            self._pts_info.setText("⚠ aucun point X;Y dans ce fichier")
+        elif perdues:
+            self._pts_info.setText(
+                f"{self._pts_info.text()} — ⚠ {perdues} ligne(s) du CSV "
+                "illisible(s)")
 
     def _on_field_changed(self, *args):
         if not self._suppressing:
@@ -5236,72 +5234,6 @@ class ParameterFormWidget(QScrollArea):
         self._ebav_pz.setVisible(self._ebav_cb.isChecked())
         self._ebav_pz_label.setVisible(self._ebav_cb.isChecked())
 
-    def _refresh_points_table(self, points):
-        """Met à jour le tableau des points avec hauteur dynamique."""
-        if not self._multi_point_table:
-            return
-        self._multi_point_table.blockSignals(True)
-        self._multi_point_table.setRowCount(len(points))
-        for i, pt in enumerate(points):
-            # # (non-éditable)
-            idx_item = QTableWidgetItem(str(i + 1))
-            idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._multi_point_table.setItem(i, 0, idx_item)
-            # X (éditable)
-            x_item = QTableWidgetItem(f"{pt.get('x', 0):.3f}")
-            self._multi_point_table.setItem(i, 1, x_item)
-            # Y (éditable)
-            y_item = QTableWidgetItem(f"{pt.get('y', 0):.3f}")
-            self._multi_point_table.setItem(i, 2, y_item)
-            # Pz (éditable) — profondeur individuelle
-            depth = pt.get('depth', '')
-            pz_item = QTableWidgetItem(
-                f"{depth:.2f}" if isinstance(depth, (int, float)) else "")
-            self._multi_point_table.setItem(i, 3, pz_item)
-        self._multi_point_table.blockSignals(False)
-
-        # Hauteur dynamique: ajustée au contenu, min 80px
-        row_h = self._multi_point_table.verticalHeader().defaultSectionSize()
-        header_h = self._multi_point_table.horizontalHeader().height()
-        desired = header_h + row_h * max(len(points), 2) + 4
-        self._multi_point_table.setMinimumHeight(min(desired, 400))
-
-        try:
-            if self._points_info is not None:
-                self._points_info.setText(f"{len(points)} point(s)")
-        except RuntimeError:
-            pass  # Widget C++ déjà supprimé
-
-    def _on_import_csv(self):
-        """Importe des points depuis un CSV (X;Y ou X,Y par ligne)."""
-        if not self._current_op:
-            return
-        filepath, _ = QFileDialog.getOpenFileName(
-            self, "Importer des points CSV",
-            "", "Fichiers CSV (*.csv *.txt);;Tous (*)")
-        if not filepath:
-            return
-        try:
-            with open(filepath, 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-                    # Support ; or , separator
-                    parts = line.replace(',', ';').split(';')
-                    if len(parts) >= 2:
-                        try:
-                            x = float(parts[0].strip())
-                            y = float(parts[1].strip())
-                            self._current_op.points.append(
-                                {'x': x, 'y': y})
-                        except ValueError:
-                            continue
-            self._refresh_points_table(self._current_op.points)
-            self._on_param_changed()
-        except Exception:
-            pass
-
     # ──── Taraudage: table spécialisée ────
 
     def _add_taraudage_fields(self, op: OperationInstance):
@@ -5332,171 +5264,6 @@ class ParameterFormWidget(QScrollArea):
 
         group.setLayout(vbox)
         self._layout.addWidget(group)
-
-    def _refresh_taraudage_table(self, points):
-        """Reconstruit le tableau taraudage avec sous-rangées pattern."""
-        tbl = self._taraudage_table
-        if not tbl:
-            return
-        tbl.blockSignals(True)
-        tbl.setRowCount(0)
-
-        visual_row = 0
-        for i, pt in enumerate(points):
-            tbl.insertRow(visual_row)
-
-            # # (non-editable)
-            idx_item = QTableWidgetItem(str(i + 1))
-            idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            idx_item.setData(Qt.ItemDataRole.UserRole, "main")
-            idx_item.setData(Qt.ItemDataRole.UserRole + 1, i)  # point index
-            tbl.setItem(visual_row, _TAR_COL_IDX, idx_item)
-
-            # X
-            x_item = QTableWidgetItem(f"{pt.get('x', 0.0):.3f}")
-            tbl.setItem(visual_row, _TAR_COL_X, x_item)
-
-            # Y
-            y_item = QTableWidgetItem(f"{pt.get('y', 0.0):.3f}")
-            tbl.setItem(visual_row, _TAR_COL_Y, y_item)
-
-            # Type (combo delegate handles editing)
-            type_item = QTableWidgetItem(pt.get('thread_type', 'M3'))
-            tbl.setItem(visual_row, _TAR_COL_TYPE, type_item)
-
-            # Pz (éditable — l'utilisateur saisit la profondeur)
-            pz_val = pt.get('depth', '')
-            if isinstance(pz_val, (int, float)) and pz_val > 0:
-                pz_item = QTableWidgetItem(f"{pz_val:.2f}")
-            else:
-                pz_item = QTableWidgetItem("")
-            tbl.setItem(visual_row, _TAR_COL_PZ, pz_item)
-
-            # Pat. checkbox — contraste amélioré
-            pat_item = QTableWidgetItem()
-            pat_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-            is_pat = pt.get('use_pattern', False)
-            pat_item.setCheckState(
-                Qt.CheckState.Checked if is_pat
-                else Qt.CheckState.Unchecked)
-            if is_pat:
-                pat_item.setBackground(QColor("#2a4a2a"))  # vert discret
-            tbl.setItem(visual_row, _TAR_COL_PAT, pat_item)
-
-            # Delete button
-            del_item = QTableWidgetItem("\u00d7")
-            del_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            del_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            tbl.setItem(visual_row, _TAR_COL_DEL, del_item)
-
-            visual_row += 1
-
-            # Sous-rangée pattern si cochée
-            if pt.get('use_pattern', False):
-                visual_row = self._insert_pattern_subrow(
-                    tbl, visual_row, pt, i)
-
-        # ── Détection de collisions ──
-        import math
-        collision_indices = set()
-        n = len(points)
-        for i in range(n):
-            for j in range(i + 1, n):
-                dx = points[i].get('x', 0) - points[j].get('x', 0)
-                dy = points[i].get('y', 0) - points[j].get('y', 0)
-                dist = math.sqrt(dx * dx + dy * dy)
-                d_i = _THREAD_DIAMETER.get(
-                    points[i].get('thread_type', 'M3'), 3.0)
-                d_j = _THREAD_DIAMETER.get(
-                    points[j].get('thread_type', 'M3'), 3.0)
-                min_dist = (d_i + d_j) / 2.0  # moyenne des 2 diamètres
-                if dist < min_dist:
-                    collision_indices.add(i)
-                    collision_indices.add(j)
-
-        # Colorier les rangées en collision en orange foncé
-        if collision_indices:
-            # Mapper point_index → visual_row
-            for visual_r in range(tbl.rowCount()):
-                idx_item = tbl.item(visual_r, _TAR_COL_IDX)
-                if not idx_item:
-                    continue
-                row_type = idx_item.data(Qt.ItemDataRole.UserRole)
-                if row_type != "main":
-                    continue
-                pt_idx = idx_item.data(Qt.ItemDataRole.UserRole + 1)
-                if pt_idx in collision_indices:
-                    for c in range(_TAR_COLS):
-                        cell = tbl.item(visual_r, c)
-                        if cell:
-                            cell.setBackground(_COLLISION_BG)
-
-        tbl.blockSignals(False)
-
-        # Hauteur dynamique
-        row_h = tbl.verticalHeader().defaultSectionSize()
-        header_h = tbl.horizontalHeader().height()
-        desired = header_h + row_h * max(tbl.rowCount(), 2) + 4
-        tbl.setMinimumHeight(min(desired, 500))
-
-        # Info avec collision
-        collision_text = ""
-        if collision_indices:
-            collision_text = f"  ⚠ {len(collision_indices)} collision(s)"
-
-        try:
-            if self._points_info is not None:
-                self._points_info.setText(
-                    f"{len(points)} point(s){collision_text}")
-        except RuntimeError:
-            pass
-
-    def _insert_pattern_subrow(self, tbl, visual_row, pt, pt_index):
-        """Insère une sous-rangée pattern sous le point donné."""
-        tbl.insertRow(visual_row)
-
-        # Marker comme sous-rangée
-        marker = QTableWidgetItem("")
-        marker.setFlags(marker.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        marker.setData(Qt.ItemDataRole.UserRole, "subrow")
-        marker.setData(Qt.ItemDataRole.UserRole + 1, pt_index)
-        marker.setBackground(_PAT_SUBROW_BG)
-        tbl.setItem(visual_row, _TAR_COL_IDX, marker)
-
-        # Labels et valeurs pattern: nbX, nbY, PasX, PasY
-        # Repartis sur les colonnes 1..4
-        labels_vals = [
-            ("nbX", f"{pt.get('x_count', 1)}"),
-            ("nbY", f"{pt.get('y_count', 1)}"),
-            ("PasX", f"{pt.get('delta_x', 10.0):.1f}"),
-            ("PasY", f"{pt.get('delta_y', 10.0):.1f}"),
-        ]
-        col_map = [_TAR_COL_X, _TAR_COL_Y, _TAR_COL_TYPE, _TAR_COL_PZ]
-        for col_idx, (label, val) in zip(col_map, labels_vals):
-            item = QTableWidgetItem(f"{label}={val}")
-            item.setBackground(_PAT_SUBROW_BG)
-            tbl.setItem(visual_row, col_idx, item)
-
-        # Colonnes Pat. et Del vides pour la sous-rangée
-        for col_idx in (_TAR_COL_PAT, _TAR_COL_DEL):
-            empty = QTableWidgetItem("")
-            empty.setFlags(empty.flags() & ~Qt.ItemFlag.ItemIsEditable
-                           & ~Qt.ItemFlag.ItemIsSelectable)
-            empty.setBackground(_PAT_SUBROW_BG)
-            tbl.setItem(visual_row, col_idx, empty)
-
-        return visual_row + 1
-
-    def _on_taraudage_delete_point(self, pt_index: int):
-        """Supprime un point taraudage par son index."""
-        if not self._current_op:
-            return
-        if 0 <= pt_index < len(self._current_op.points):
-            self._current_op.points.pop(pt_index)
-        self._refresh_taraudage_table(self._current_op.points)
-        self._on_param_changed()
 
     def _on_ebav_toggled(self, checked: bool):
         """Affiche/masque le combo outil ébavurage."""
@@ -10493,9 +10260,32 @@ class OperationsPanel(QWidget):
                 self, "Programmes outils",
                 f"Impossible de lancer « {prog_name} »:\n{err}")
 
+    def ajouter_operations(self, ops: list, titre: str) -> int:
+        """Ajoute des opérations à la fin du programme: une seule
+        annulation les reprend toutes. Rend leur nombre."""
+        ops = list(ops)
+        if not ops:
+            return 0
+        with self._ajout_sans_rechargement():
+            if self._undo_stack is None:
+                for op in ops:
+                    self.program.add_operation(op)
+                return len(ops)
+            from src.core.undo_commands import AddOperationCommand
+            self._undo_stack.beginMacro(titre)
+            try:
+                for op in ops:
+                    self._undo_stack.push(
+                        AddOperationCommand(self.program, op))
+            finally:
+                self._undo_stack.endMacro()
+        return len(ops)
+
     def _add_favorite(self, ops_list: list):
         """Insère une séquence d'opérations depuis un favori."""
         self._show_main_content()
+        import copy
+        neuves = []
         for op_data in ops_list:
             op_type = op_data.get('type', '')
             try:
@@ -10506,7 +10296,9 @@ class OperationsPanel(QWidget):
             op = OperationInstance(op_type, op_name)
             op.params = self._default_params.get_defaults(op_type)
             # Appliquer les paramètres du favori
-            fav_params = op_data.get('params', {})
+            # (copie: deux insertions partageaient leurs listes — champs,
+            # contours —, modifier l'une modifiait l'autre)
+            fav_params = copy.deepcopy(op_data.get('params', {}))
             op.params.update(fav_params)
             # Auto-sélectionner l'outil par article
             tool_article = op_data.get('tool_article', '')
@@ -10525,7 +10317,8 @@ class OperationsPanel(QWidget):
             if op_type == "decalage_origine":
                 from src.operations.decalage_origine import DecalageOrigine
                 op.name = DecalageOrigine.build_dynamic_name(op.params)
-            self.program.add_operation(op)
+            neuves.append(op)
+        self.ajouter_operations(neuves, "Insérer un favori")
         if self.program.operation_count > 0:
             self.op_list.select_op(
                 self.program.operation_count - 1)
@@ -11560,8 +11353,7 @@ class OperationsPanel(QWidget):
                 QMessageBox.warning(
                     self, "Sous-programme", f"Fichier illisible:\n{exc}")
                 return
-            for op in ops:
-                self.program.add_operation(op)
+            self.ajouter_operations(ops, f"Insérer {nom}")
             self._refresh_list()
             if ops:
                 self.op_list.select_op(
@@ -12397,9 +12189,15 @@ class OperationsPanel(QWidget):
             return
 
         # Appliquer le nouvel ordre
-        new_ops = [ops[idx] for idx in new_order]
-        self.program.operations[:] = new_ops
-        self.program._mark_modified()
+        # (`operations` rend une COPIE: la réordonner ne changeait rien)
+        anciens = [op.id for op in ops]
+        nouveaux = [ops[idx].id for idx in new_order]
+        self.program.reorder_operations(nouveaux)
+        if self._undo_stack is not None:
+            from src.core.undo_commands import ReorderOperationsCommand
+            self._undo_stack.push(ReorderOperationsCommand(
+                self.program, anciens, nouveaux, skip_first_redo=True))
+        self._current_index = -1
         self._refresh_list()
         self.code_needs_update.emit()
         # Vérifier si miroir X/Y implique un changement de direction taraudage

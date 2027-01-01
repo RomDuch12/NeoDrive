@@ -43,6 +43,13 @@ def list_templates() -> List[Dict]:
     return result
 
 
+def chemin_template(name: str) -> str:
+    """Le fichier d'un template de ce nom."""
+    sur = "".join(c if c.isalnum() or c in (' ', '-', '_')
+                  else '_' for c in name.strip()).strip()
+    return os.path.join(_templates_dir(), f"{sur}.ndpt")
+
+
 def save_template(program: ProgramModel, name: str,
                   description: str = "") -> str:
     """Sauvegarde le programme courant comme template.
@@ -56,11 +63,10 @@ def save_template(program: ProgramModel, name: str,
         'settings': program.settings.to_dict(),
         'operations': [op.to_dict() for op in program.operations],
     }
-    safe_name = "".join(c if c.isalnum() or c in (' ', '-', '_')
-                        else '_' for c in name).strip()
-    filepath = os.path.join(_templates_dir(), f"{safe_name}.ndpt")
+    filepath = chemin_template(name)
     from src.core.fichiers_surs import ecrire_json_sur
-    ecrire_json_sur(filepath, data, indent=2, ensure_ascii=False)
+    ecrire_json_sur(filepath, data, garder_bak=True, indent=2,
+                    ensure_ascii=False)
     return filepath
 
 

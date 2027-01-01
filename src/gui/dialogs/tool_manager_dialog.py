@@ -1537,20 +1537,38 @@ class ToolManagerPanel(QWidget):
             # ou dict d'outils à plat
             tools_data = data.get('tools', data)
             count = 0
+            remplaces = []
             skipped = []
             for tid, tdata in tools_data.items():
                 if not isinstance(tdata, dict):
                     continue
+                if not (tdata.get('name') or tdata.get('article_nr')):
+                    # un autre .json (réglages, bruts…) y créait des
+                    # outils sans nom ni référence
+                    skipped.append(str(tid))
+                    continue
                 try:
-                    self.tool_lib.tools[tid] = Tool(tdata)
+                    neuf = Tool(tdata)
+                    ancien = self.tool_lib.tools.get(tid)
+                    if ancien is not None and \
+                            ancien.to_dict() != neuf.to_dict():
+                        remplaces.append(ancien.name)
+                    self.tool_lib.tools[tid] = neuf
                     count += 1
                 except Exception:
                     skipped.append(tid)
-            self.tool_lib.save()
+            if count:
+                self.tool_lib.save()
             self._refresh_table()
             msg = f"{count} outil(s) importé(s) depuis {path}"
+            if remplaces:
+                msg += (f"\n\n{len(remplaces)} outil(s) déjà présent(s), "
+                        "mis à jour: " + ', '.join(remplaces[:12])
+                        + ("…" if len(remplaces) > 12 else "")
+                        + "\n(l'ancienne bibliothèque reste en .bak)")
             if skipped:
-                msg += f"\nIgnoré(s): {', '.join(skipped)}"
+                msg += ("\n\nIgnoré(s): " + ', '.join(skipped[:12])
+                        + ("…" if len(skipped) > 12 else ""))
             QMessageBox.information(self, "Import", msg)
         except Exception as e:
             QMessageBox.warning(

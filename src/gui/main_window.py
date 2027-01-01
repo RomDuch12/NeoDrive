@@ -3849,6 +3849,14 @@ class MainWindow(QMainWindow):
         stack.setUndoLimit(100)
         return stack
 
+    def _vider_programme(self) -> None:
+        """Vide l'onglet avant d'y mettre un autre programme, SANS
+        l'annulation de l'ancien: Ctrl+Z y retirait une opération du
+        nouveau, celle qui se trouvait au même rang."""
+        self.program.clear()
+        if self.undo_stack is not None:
+            self.undo_stack.clear()
+
     def _refresh_tab_titles(self, *args):
         """Rafraîchit les onglets programmes: couleur par onglet et
         indicateur ● pour les programmes modifiés non sauvés."""
@@ -5023,7 +5031,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self.program.clear()
+        self._vider_programme()
         # Réinitialiser aussi le nom/filepath de l'onglet actif
         # (sinon l'onglet garde le nom de l'ancien fichier)
         self._update_prog_tab_name("")
@@ -5072,12 +5080,25 @@ class MainWindow(QMainWindow):
 
     def _on_browse(self):
         dlg = ProgramBrowserDialog(self._programs_dir, self)
-        if dlg.exec() == ProgramBrowserDialog.DialogCode.Accepted:
+        choix = dlg.exec()
+        self._suivre_deplacements(dlg)
+        if choix == ProgramBrowserDialog.DialogCode.Accepted:
             if dlg.selected_filepath:
                 if dlg.selected_type == "program":
                     self._ouvrir_programme(dlg.selected_filepath)
                 else:
                     self._import_subprogram_file(dlg.selected_filepath)
+
+    def _suivre_deplacements(self, dlg) -> None:
+        """Les onglets ouverts suivent leur fichier rangé ailleurs."""
+        if not dlg.deplacements:
+            return
+        for tab in self._program_tabs:
+            prog = tab.get('program')
+            if tab.get('filepath'):
+                tab['filepath'] = dlg.nouveau_chemin(tab['filepath'])
+            if prog is not None and prog.filepath:
+                prog.filepath = dlg.nouveau_chemin(prog.filepath)
 
     def _on_reopen_closed_tab(self):
         """Rouvre une archive d'onglet fermé dans un NOUVEL onglet."""
@@ -5152,7 +5173,7 @@ class MainWindow(QMainWindow):
         try:
             new_program = ProgramSerializer.load(
                 filepath, self.tool_library)
-            self.program.clear()
+            self._vider_programme()
             self.program.settings = new_program.settings
             self.program.description = getattr(new_program,
                                                'description', '')
@@ -5283,8 +5304,8 @@ class MainWindow(QMainWindow):
     def _import_subprogram_file(self, filepath: str):
         try:
             ops = SubProgramSerializer.load(filepath, self.tool_library)
-            for op in ops:
-                self.program.add_operation(op)
+            self.operations_panel.ajouter_operations(
+                ops, f"Importer {os.path.basename(filepath)}")
             self._status_label.setText(
                 f"Importé: {len(ops)} opération(s)")
         except Exception as e:
@@ -5596,7 +5617,7 @@ class MainWindow(QMainWindow):
                 if perime:
                     kind += (" — modifié après son export par NeoDrive: "
                              "ouvert tel qu'il est, en blocs")
-            self.program.clear()
+            self._vider_programme()
             self.program.settings = new_prog.settings
             for op in new_prog.operations:
                 self.program.add_operation(op)
@@ -5860,6 +5881,16 @@ class MainWindow(QMainWindow):
             "Nom du template:")
         if not ok or not name.strip():
             return
+        from src.io.template_manager import chemin_template
+        if os.path.exists(chemin_template(name)) and QMessageBox.question(
+                self, "Sauver template",
+                f"Le template « {name.strip()} » existe déjà.\n\n"
+                "Le remplacer ? (l'ancien reste en .bak)",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) \
+                != QMessageBox.StandardButton.Yes:
+            return
         desc, _ = QInputDialog.getText(
             self, "Sauver template",
             "Description (optionnel):")
@@ -5899,14 +5930,20 @@ class MainWindow(QMainWindow):
                 return
         try:
             new_prog = load_template(tpl['filepath'], self.tool_library)
-            self.program.clear()
+            self._vider_programme()
             self.program.settings = new_prog.settings
             for op in new_prog.operations:
                 self.program.add_operation(op)
+            # un programme neuf: l'onglet ne garde ni le nom ni le
+            # fichier de celui qu'il remplace
+            self._update_prog_tab_name("")
             self.params_panel.refresh_from_model()
             self._regenerate_code()
+            ecart = tpl['op_count'] - new_prog.operation_count
             self._status_label.setText(
-                f"Template chargé: {tpl['name']}")
+                f"Template chargé: {tpl['name']}"
+                + (f" — ⚠ {ecart} opération(s) d'un type inconnu de "
+                   "cette version, non reprise(s)" if ecart > 0 else ""))
         except Exception as e:
             QMessageBox.warning(
                 self, "Erreur", f"Impossible de charger le template:\n{e}")
@@ -5981,7 +6018,7 @@ class MainWindow(QMainWindow):
                                  source: str = "DXF"):
         from src.operations.registry import OperationRegistry
 
-        count = 0
+        neuves = []
         for op_data in ops_data:
             op_type = op_data.get('operation_type', '')
             try:
@@ -6007,9 +6044,10 @@ class MainWindow(QMainWindow):
                 op.group_id = str(op_data['group_id'])
                 op.group_name = str(op_data.get('group_name') or op.name)
                 op.group_libre = bool(op_data.get('group_libre'))
-            self.program.add_operation(op)
-            count += 1
+            neuves.append(op)
 
+        count = self.operations_panel.ajouter_operations(
+            neuves, f"Ajouter depuis {source}")
         if count > 0:
             self._status_label.setText(
                 f"{count} opération(s) ajoutée(s) depuis {source}")
@@ -7120,7 +7158,7 @@ class MainWindow(QMainWindow):
         prog, avert, _absents = vj.programme_depuis_job(
             job, self.tool_library, ajouter_outils=mode)
         self._onglet_libre()
-        self.program.clear()
+        self._vider_programme()
         self.program.settings = prog.settings
         for op in prog.operations:
             self.program.add_operation(op)
