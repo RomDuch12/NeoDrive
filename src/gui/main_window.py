@@ -5525,7 +5525,9 @@ class MainWindow(QMainWindow):
         lay.addLayout(btns)
         return dlg.exec() == QDialog.DialogCode.Accepted
 
-    def _on_export_simpl(self):
+    def _valider_avant_export(self) -> bool:
+        """Les contrôles que tout programme passe avant de partir à la
+        machine: .SimPl comme touche de fonction."""
         # Validation croisée avant export
         from src.core.validator import validate_program, ValidationMessage
         msgs = validate_program(self.program, self.tool_library)
@@ -5536,7 +5538,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "Erreurs de validation",
                 f"{len(errors)} erreur(s) détectée(s):\n\n{detail}")
-            return
+            return False
         if warnings:
             detail = "\n".join(str(m) for m in warnings)
             reply = QMessageBox.question(
@@ -5546,7 +5548,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes |
                 QMessageBox.StandardButton.No)
             if reply != QMessageBox.StandardButton.Yes:
-                return
+                return False
 
         # ── Filet anti-collision: cohérence strokeRapid/Cutting ──
         stroke_issues = SimPlGenerator.verify_stroke_consistency(
@@ -5564,10 +5566,13 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if reply != QMessageBox.StandardButton.Yes:
-                return
+                return False
 
         # ── Accents dans les textes vus par l'opérateur ──
-        if not self._check_accents_before_export():
+        return bool(self._check_accents_before_export())
+
+    def _on_export_simpl(self):
+        if not self._valider_avant_export():
             return
 
         # ── Diff depuis le dernier export de cet onglet ──
@@ -5873,6 +5878,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "Touche de fonction",
                 "Le programme est vide.")
+            return
+        # les contrôles de l'export .SimPl: le module d'une touche
+        # partait sans eux, erreurs et hauteurs de dégagement comprises
+        if not self._valider_avant_export():
             return
         if not self._confirmer_structure(self.code_panel.get_code()):
             return

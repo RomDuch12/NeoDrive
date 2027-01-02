@@ -611,8 +611,12 @@ def _percage(op, pt, forme, x, y, p, couleur):
         cercle = _contour_forme(('circle', d), x, y, 32)
         out.append((_a_z(cercle, 0.0), couleur, 'surface'))
         kind = getattr(op, 'operation_type', '')
-        filet = str(pt.get('thread_type') or (op.params or {}).get(
-            'thread_type') or '')
+        if kind == 'taraudage':
+            from src.operations.taraudage import filet_du_point
+            filet = filet_du_point(pt, op.params)
+        else:
+            filet = str(pt.get('thread_type') or (op.params or {}).get(
+                'thread_type') or '')
         pas = PAS_FILET.get(filet.replace(',', '.').strip().upper())
         if kind.startswith('taraudage') and pas and p > 0:
             # l'hélice du filet, au pas

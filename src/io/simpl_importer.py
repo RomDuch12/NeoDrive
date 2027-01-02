@@ -766,10 +766,8 @@ def import_simpl(filepath: str,
 
         # Résoudre l'outil par article
         if tool_article and tool_library:
-            for tid, tool in tool_library.tools.items():
-                if tool.article_nr == tool_article:
-                    op.tool_id = tid
-                    break
+            op.tool_id = (tool_library.id_par_article(tool_article)
+                          or op.tool_id)
 
         program.add_operation(op)
 

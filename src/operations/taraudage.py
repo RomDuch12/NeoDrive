@@ -15,6 +15,15 @@ THREAD_DIAMETER = {
     "M6": 6.0, "M8": 8.0, "M10": 10.0
 }
 
+
+def filet_du_point(pt, params) -> str:
+    """Le filetage qu'un point reçoit dans le programme: le sien, sinon
+    celui de l'opération. À l'écran, dans les temps et dans le code: un
+    seul endroit décide."""
+    return str((pt or {}).get('thread_type')
+               or (params or {}).get('thread_name') or 'M3')
+
+
 # Pas du filet (ISO pas gros, mm)
 PAS_FILET = {
     "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8,

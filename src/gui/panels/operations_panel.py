@@ -9,6 +9,7 @@ et formulaire de paramètres dynamique.
 """
 
 import copy
+import math
 import os
 import uuid
 import re
@@ -117,23 +118,29 @@ class CalcLineEdit(QLineEdit):
         self._min_val = min_val
         self._max_val = max_val
         self._value = default
+        #: le texte que le champ a écrit lui-même
+        self._affiche = formater_cote(default, decimals)
         self._just_focused = False
         self.setMaximumWidth(65)
         self.setMaximumHeight(26)
         self.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.setText(formater_cote(default, decimals))
+        self.setText(self._affiche)
         self.editingFinished.connect(self._on_editing_finished)
 
     def value(self) -> float:
         return self._value
 
+    def _ecrire(self):
+        self._affiche = formater_cote(self._value, self._decimals)
+        self.setText(self._affiche)
+
     def setValue(self, val: float):
         self._value = max(self._min_val, min(self._max_val, val))
-        self.setText(formater_cote(self._value, self._decimals))
+        self._ecrire()
 
     def setDecimals(self, d: int):
         self._decimals = d
-        self.setText(formater_cote(self._value, d))
+        self._ecrire()
 
     def setRange(self, min_val: float, max_val: float):
         self._min_val = min_val
@@ -141,11 +148,16 @@ class CalcLineEdit(QLineEdit):
 
     def _on_editing_finished(self):
         raw = self.text()
+        # Texte intact: la valeur aussi. Il est arrondi à l'affichage,
+        # et le relire changeait un pas de 9,525 en 9,5 au passage de
+        # Tab dans le champ
+        if raw == self._affiche:
+            return
         result = _calc_eval(raw, self._value)
         result = max(self._min_val, min(self._max_val, result))
         old = self._value
         self._value = result
-        self.setText(formater_cote(result, self._decimals))
+        self._ecrire()
         if abs(old - result) > 1e-9:
             self.valueChanged.emit(result)
 
@@ -227,7 +239,10 @@ class _CalcCellDelegate(QStyledItemDelegate):
     def setModelData(self, editor, model, index):
         raw = editor.text()
         current = index.data(Qt.ItemDataRole.DisplayRole) or ""
-        result = _calc_eval(raw, 0.0)
+        result = _calc_eval(raw, math.nan)
+        if not math.isfinite(result):
+            return      # illisible ou vide: la valeur reste (elle
+            #             passait à 0 sans rien dire)
         # Sub-row pattern: reconstruire "label=value"
         if '=' in current:
             label = current.split('=', 1)[0]
@@ -449,6 +464,11 @@ class DathreadPointsWidget(QWidget):
     #: ne s'affichent pas tant que l'opé ne les a pas faits siens
     diametres_actifs = True
 
+    #: le filetage d'un point qui ne dit pas le sien, et la profondeur
+    #: d'un motif neuf: ceux de l'opération, comme dans le programme
+    filet_defaut = 'M4'
+    profondeur_defaut = 6.0
+
     def __init__(self, show_thread_type: bool = False,
                  show_patterns: bool = False, parent=None,
                  show_diameter: bool = False):
@@ -616,19 +636,27 @@ class DathreadPointsWidget(QWidget):
         return points
 
     def add_point(self, x: float, y: float, depth=None,
-                  thread_type='M4'):
+                  thread_type=None):
         """Ajoute un point (depuis DXF, inject, etc.)."""
         pt = {'x': x, 'y': y}
         if depth is not None:
             pt['depth'] = depth
         if self._show_thread_type:
-            pt['thread_type'] = thread_type
+            pt['thread_type'] = thread_type or self._filet_voisin()
         self._add_point_row(pt)
         self._update_info()
         if not self._suppressing:
             self.points_changed.emit()
 
-    def add_points(self, points: list, thread_type: str = 'M4',
+    def _filet_voisin(self) -> str:
+        """Le filetage d'un point neuf: celui de la dernière rangée
+        (on perce rarement un seul M6), à défaut celui de l'opération."""
+        for rangees in (self._point_rows, self._pattern_rows):
+            if rangees and 'type' in rangees[-1]:
+                return rangees[-1]['type'].currentText()
+        return self.filet_defaut
+
+    def add_points(self, points: list, thread_type: str = '',
                    depth_default=None):
         """Ajoute un LOT de points d'un coup.
 
@@ -637,6 +665,8 @@ class DathreadPointsWidget(QWidget):
         d'une minute, le temps croissant avec le nombre déjà posé."""
         if not points:
             return
+        if self._show_thread_type and not thread_type:
+            thread_type = self._filet_voisin()
         ancien = self._suppressing
         self._suppressing = True
         # Qt recalcule la mise en page à chaque widget ajouté: sur
@@ -650,8 +680,8 @@ class DathreadPointsWidget(QWidget):
                 if profondeur is not None:
                     ligne['depth'] = profondeur
                 if self._show_thread_type:
-                    ligne['thread_type'] = pt.get('thread_type',
-                                                  thread_type)
+                    ligne['thread_type'] = (pt.get('thread_type')
+                                            or thread_type)
                 if self._show_diameter and pt.get('diameter'):
                     ligne['diameter'] = pt['diameter']
                 self._add_point_row(ligne)
@@ -890,7 +920,12 @@ class DathreadPointsWidget(QWidget):
         combo = NoScrollComboBox()
         for t in _TARAUDAGE_THREAD_TYPES:
             combo.addItem(t)
-        combo.setCurrentText(pt.get('thread_type', 'M4'))
+        filet = str(pt.get('thread_type') or self.filet_defaut)
+        if combo.findText(filet) < 0:
+            # hors de la liste (M12, M2…): montré tel quel. Il passait
+            # en M2.5, le premier de la liste, au premier champ touché
+            combo.addItem(filet)
+        combo.setCurrentText(filet)
         combo.setMinimumWidth(0)
         sp = combo.sizePolicy()
         sp.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
@@ -969,13 +1004,15 @@ class DathreadPointsWidget(QWidget):
                                 default=pt.get('x_count', 2))
         nby_e = CalcIntLineEdit(min_val=1, max_val=999,
                                 default=pt.get('y_count', 2))
-        pasx_e = CalcLineEdit(decimals=1, min_val=-999, max_val=999,
+        pasx_e = CalcLineEdit(decimals=3, min_val=-999, max_val=999,
                               default=pt.get('delta_x', 10.0))
-        pasy_e = CalcLineEdit(decimals=1, min_val=-999, max_val=999,
+        pasy_e = CalcLineEdit(decimals=3, min_val=-999, max_val=999,
                               default=pt.get('delta_y', 10.0))
-        depth_def = pt.get('depth', 6.0)
+        # 0: la profondeur de l'opération, comme pour un point. « 6 »
+        # s'affichait, et s'écrivait au premier champ touché
+        depth_def = pt.get('depth', 0)
         if not isinstance(depth_def, (int, float)):
-            depth_def = 6.0
+            depth_def = 0
         pz_e = CalcLineEdit(decimals=2, min_val=0, max_val=200,
                             default=depth_def)
         for w in (x_e, y_e, nbx_e, nby_e, pasx_e, pasy_e, pz_e):
@@ -1017,7 +1054,7 @@ class DathreadPointsWidget(QWidget):
     def _on_add_point(self):
         pt = {'x': 0, 'y': 0}
         if self._show_thread_type:
-            pt['thread_type'] = 'M4'
+            pt['thread_type'] = self._filet_voisin()
         self._add_point_row(pt)
         self._update_info()
         self.points_changed.emit()
@@ -1037,8 +1074,8 @@ class DathreadPointsWidget(QWidget):
               'delta_x': 10.0, 'delta_y': 10.0,
               'depth': 0}
         if self._show_thread_type:
-            pt['depth'] = 6.0
-            pt['thread_type'] = 'M4'
+            pt['depth'] = self.profondeur_defaut
+            pt['thread_type'] = self._filet_voisin()
         self._add_pattern_row(pt)
         self._update_info()
         self.points_changed.emit()
@@ -5252,6 +5289,10 @@ class ParameterFormWidget(QScrollArea):
                     or any(pt.get('use_pattern') for pt in op.points))
         self._dathread_widget = DathreadPointsWidget(
             show_thread_type=True, show_patterns=show_pat, parent=self)
+        from src.operations.taraudage import filet_du_point
+        self._dathread_widget.filet_defaut = filet_du_point({}, op.params)
+        self._dathread_widget.profondeur_defaut = \
+            self._profondeur_de_l_ope(op)
         self._dathread_widget.load_points(op.points)
         self._dathread_widget.points_changed.connect(
             self._on_dathread_points_changed)
@@ -5306,6 +5347,13 @@ class ParameterFormWidget(QScrollArea):
             # Default: Chamfer 90° z3L3 (article 0068479)
             if tool.article_nr == "0068479" and default_idx < 0:
                 default_idx = combo.count() - 1
+        if selected_id and combo.findData(selected_id) < 0:
+            # l'outil de l'opération, quel qu'il soit: ouvrir le
+            # formulaire le remplaçait par le premier de la liste
+            outil = self._tool_library.get_tool(selected_id)
+            if outil is not None:
+                combo.addItem(f"⚠ {outil.display_name}", selected_id)
+                first_idx = combo.count() - 1
         if combo.count() == 0:
             combo.addItem("(aucun outil ébav.)", "")
         # Si pas de selected_id, utiliser le default 0068479
@@ -7981,9 +8029,8 @@ class ParameterFormWidget(QScrollArea):
             self._bpm_tool2_combo = NoScrollComboBox()
             # Peupler avec les outils taraud (M*)
             if self._tool_library:
-                tap_types = ['M3', 'M4', 'M5', 'M6', 'M8']
                 compatible = self._tool_library.get_tools_for_operation(
-                    tap_types)
+                    _TARAUDAGE_THREAD_TYPES)
                 self._bpm_tool2_combo.addItem("-- Sélectionner --", "")
                 for tid, tool in compatible.items():
                     self._bpm_tool2_combo.addItem(tool.display_name, tid)
@@ -8044,6 +8091,16 @@ class ParameterFormWidget(QScrollArea):
             if tid == tool_id_or_article:
                 self._bpm_tool2_combo.setCurrentIndex(i)
                 return
+        # Hors de la liste (outil sans type de filet): celui de
+        # l'opération quand même, pas l'outil par défaut
+        outil = self._tool_library.get_tool(tool_id_or_article) \
+            if self._tool_library else None
+        if outil is not None:
+            self._bpm_tool2_combo.addItem(f"⚠ {outil.display_name}",
+                                          tool_id_or_article)
+            self._bpm_tool2_combo.setCurrentIndex(
+                self._bpm_tool2_combo.count() - 1)
+            return
         # Essai par article_nr
         self._auto_select_tool2_by_article(tool_id_or_article)
 
@@ -8189,6 +8246,15 @@ class ParameterFormWidget(QScrollArea):
 
         QTimer.singleShot(duration_ms, _restore)
 
+    @staticmethod
+    def _profondeur_de_l_ope(op, sinon: float = 6.0) -> float:
+        """Le Pz de l'opération: celui des points qui n'en ont pas."""
+        try:
+            pz = float(op.params.get('depth') or 0.0)
+        except (TypeError, ValueError):
+            pz = 0.0
+        return pz if pz > 0 else sinon
+
     def set_coordinates(self, x: float, y: float):
         """Appelé depuis l'éditeur DXF pour injecter les coordonnées."""
         if self._is_multi_point and self._current_op:
@@ -8196,8 +8262,8 @@ class ParameterFormWidget(QScrollArea):
                 is_tar = (self._current_op.operation_type == "taraudage")
                 self._dathread_widget.add_point(
                     x, y,
-                    depth=6.0 if is_tar else None,
-                    thread_type='M4' if is_tar else 'M4')
+                    depth=self._profondeur_de_l_ope(self._current_op)
+                    if is_tar else None)
                 self._current_op.points = (
                     self._dathread_widget.collect_points())
                 self._dathread_widget.flash()
@@ -8217,9 +8283,10 @@ class ParameterFormWidget(QScrollArea):
         if self._dathread_widget:
             is_tar = (self._current_op.operation_type == "taraudage")
             # CONSERVER le Pz venant de la source (DXF to Op);
-            # fallback 6.0 seulement pour taraudage sans Pz
+            # à défaut celui de l'opération, pour un taraudage
             self._dathread_widget.add_points(
-                points, depth_default=6.0 if is_tar else None)
+                points, depth_default=self._profondeur_de_l_ope(
+                    self._current_op) if is_tar else None)
             self._current_op.points = (
                 self._dathread_widget.collect_points())
             self._dathread_widget.flash()
@@ -10301,12 +10368,10 @@ class OperationsPanel(QWidget):
             fav_params = copy.deepcopy(op_data.get('params', {}))
             op.params.update(fav_params)
             # Auto-sélectionner l'outil par article
-            tool_article = op_data.get('tool_article', '')
-            if tool_article and self.tool_library:
-                for tid, tool in self.tool_library.tools.items():
-                    if tool.article_nr == tool_article:
-                        op.tool_id = tid
-                        break
+            if self.tool_library:
+                op.tool_id = self.tool_library.id_par_article(
+                    op_data.get('tool_article', ''),
+                    op_data.get('tool_name', '')) or op.tool_id
             # Points multi-point du favori (perçages/taraudages)
             fav_points = op_data.get('points', [])
             if fav_points:
@@ -10794,6 +10859,7 @@ class OperationsPanel(QWidget):
                 tool = self.tool_library.get_tool(op.tool_id)
                 if tool:
                     entry['tool_article'] = tool.article_nr
+                    entry['tool_name'] = tool.name
             if op.points:
                 entry['points'] = [dict(p) for p in op.points]
             ops_list.append(entry)
@@ -10854,6 +10920,7 @@ class OperationsPanel(QWidget):
             tool = self.tool_library.get_tool(op.tool_id)
             if tool:
                 entry['tool_article'] = tool.article_nr
+                entry['tool_name'] = tool.name
         if op.points:
             entry['points'] = [dict(p) for p in op.points]
         return entry
@@ -11432,6 +11499,7 @@ class OperationsPanel(QWidget):
                 tool = self.tool_library.get_tool(op.tool_id)
                 if tool:
                     data['tool_article'] = tool.article_nr
+                    data['tool_name'] = tool.name
             payload['operations'].append(data)
         QApplication.clipboard().setText(
             json.dumps(payload, ensure_ascii=False, indent=1))
@@ -11468,13 +11536,11 @@ class OperationsPanel(QWidget):
             op.id = str(uuid.uuid4())[:8]      # nouvelle identité
             op.name = self._unique_copy_name(op.name)
             # Résoudre l'outil par article dans CETTE bibliothèque
-            article = data.get('tool_article', '')
             op.tool_id = ""
-            if article and self.tool_library:
-                for tid, tool in self.tool_library.tools.items():
-                    if tool.article_nr == article:
-                        op.tool_id = tid
-                        break
+            if self.tool_library:
+                op.tool_id = self.tool_library.id_par_article(
+                    data.get('tool_article', ''),
+                    data.get('tool_name', ''))
             if self._undo_stack:
                 from src.core.undo_commands import AddOperationCommand
                 self._undo_stack.push(AddOperationCommand(

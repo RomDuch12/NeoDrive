@@ -1287,9 +1287,10 @@ class DxfCanvas(QGraphicsView):
             d = self._tool_diameter(op)
             return ('circle', d) if d > 0 else None
         if kind in ("taraudage", "taraudage_brut"):
-            thread = (pt.get('thread_type')
-                      or p.get('thread_type')
-                      or p.get('thread_name') or '')
+            from src.operations.taraudage import filet_du_point
+            thread = (filet_du_point(pt, p) if kind == "taraudage"
+                      else pt.get('thread_type')
+                      or p.get('thread_type') or '')
             d = self._thread_diameter(thread)
             return ('circle', d) if d > 0 else None
         if kind == "filetage_special":

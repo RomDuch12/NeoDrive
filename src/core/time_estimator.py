@@ -75,11 +75,14 @@ def estimate_op_seconds(op, tool) -> Optional[float]:
 
     if op_type in ("taraudage", "taraudage_brut"):
         # Hélice de filetage: (profondeur/pas) tours de π·d
+        from src.operations.taraudage import filet_du_point
         holes_per_point = 2 if op_type == "taraudage_brut" else 1
         total = 0.0
         pts = getattr(op, 'points', None) or [{}]
         for pt in pts:
-            tt = pt.get('thread_type', params.get('thread_type', 'M4'))
+            tt = (filet_du_point(pt, params) if op_type == "taraudage"
+                  else pt.get('thread_type')
+                  or params.get('thread_type') or 'M4')
             pitch = THREAD_PITCH.get(tt, 0.7)
             d = THREAD_DIAM.get(tt, 4.0)
             pt_depth = pt.get('depth')

@@ -552,6 +552,23 @@ class ToolLibrary:
                 jumeau = jumeau or tool
         return jumeau
 
+    def id_par_article(self, article_nr: str, nom: str = '') -> str:
+        """L'identifiant de l'outil qu'une opération copiée ou mise en
+        favori portait: même article ET même nom (un jumeau « avances
+        DATRON » a l'article de sa fiche), sinon l'article — la fiche
+        d'abord —, sinon le nom seul, pour un outil sans article."""
+        sans_jumeau = jumeau = ''
+        for tid, tool in self.tools.items():
+            if (tool.article_nr or '') != (article_nr or ''):
+                continue
+            if nom and tool.name == nom:
+                return tid
+            if tool.jumeau_de:
+                jumeau = jumeau or tid
+            else:
+                sans_jumeau = sans_jumeau or tid
+        return (sans_jumeau or jumeau) if article_nr else ''
+
     def jumeau(self, tool_id: str) -> Optional[str]:
         """L'identifiant du jumeau « avances DATRON » de cet outil."""
         for tid, tool in self.tools.items():

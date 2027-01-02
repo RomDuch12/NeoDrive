@@ -2192,8 +2192,9 @@ class SimPlGenerator:
             for pt in pts:
                 pt_params = dict(default_params)
                 if op.operation_type == "taraudage":
-                    pt_params['thread_name'] = pt.get(
-                        'thread_type', 'M3')
+                    from src.operations.taraudage import filet_du_point
+                    pt_params['thread_name'] = filet_du_point(
+                        pt, op.params)
                 pt_depth = pt.get('depth')
                 if pt_depth is not None:
                     pt_params['depth'] = pt_depth
