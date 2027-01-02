@@ -5491,7 +5491,12 @@ class ParameterFormWidget(QScrollArea):
             combo = NoScrollComboBox()
             for choice in pdef.choices:
                 combo.addItem(choice)
-            if val in pdef.choices:
+            if val not in (None, "") and val not in pdef.choices:
+                # une valeur que la liste ignore (programme importé,
+                # autre version) est celle qui sort dans le code: la
+                # montrer, au lieu du premier choix
+                combo.addItem(str(val))
+            if val not in (None, ""):
                 combo.setCurrentText(str(val))
             if len(pdef.choices) > 40:
                 # une liste longue (les polices du poste) ne dicte pas
@@ -6302,8 +6307,13 @@ class ParameterFormWidget(QScrollArea):
                 combo.addItem(gp.nom_outil(bibliotheque, identifiant),
                               identifiant)
             index = combo.findData(poste.tool_id)
-            if index >= 0:
-                combo.setCurrentIndex(index)
+            if index < 0:
+                # d'un autre genre, ou aucun: la liste montrait son
+                # premier outil comme si c'était celui du poste
+                combo.insertItem(0, gp.nom_outil(bibliotheque, poste.tool_id)
+                                 or "(aucun outil)", poste.tool_id)
+                index = 0
+            combo.setCurrentIndex(index)
             combo.currentIndexChanged.connect(
                 lambda _i, c=combo, i=ident: self.gamme_poste_edited.emit(
                     i, {'tool_id': c.currentData() or ""}))
@@ -6311,19 +6321,19 @@ class ParameterFormWidget(QScrollArea):
 
             classe = OperationRegistry.get(poste.operation_type)
             cle = getattr(classe, 'CLE_PROFONDEUR', 'profondeur')
-            cote = SpinCote(decimales=2)
-            cote.setRange(0.01, 100.0)
-            cote.setValue(float(poste.params.get(cle, 1.0) or 1.0))
+            cote = SpinCote(decimales=3)
+            lue = poste.params.get(cle)
+            lue = 1.0 if lue is None else float(lue)
+            cote.setRange(min(0.01, lue), max(100.0, lue))
+            cote.setValue(lue)
             cote.setToolTip("Cote visée (mm)")
-            cote.editingFinished.connect(
-                lambda w=cote, i=ident, k=cle: self.gamme_poste_edited.emit(
-                    i, {'params': {k: float(w.value())}}))
+            self._emettre_si_change(cote, ident, cle)
             _cellule(self._GAMME_COL_COTE, cote)
 
             # la passe en Z de cet outil: de combien il descend à
             # chaque tour (0 = tout d'un coup, ou la moitié du Ø pour
             # une cylindrique)
-            passe = SpinCote(decimales=2)
+            passe = SpinCote(decimales=3)
             passe.setRange(0.0, 50.0)
             passe.setSpecialValueText("auto")
             passe.setValue(float(poste.params.get('profondeur_passe',
@@ -6332,20 +6342,16 @@ class ParameterFormWidget(QScrollArea):
                              "chaque passage (mm). 0 = auto: tout en "
                              "une descente pour une conique, la "
                              "moitié du Ø pour une cylindrique.")
-            passe.editingFinished.connect(
-                lambda w=passe, i=ident: self.gamme_poste_edited.emit(
-                    i, {'params': {'profondeur_passe': float(w.value())}}))
+            self._emettre_si_change(passe, ident, 'profondeur_passe')
             _cellule(self._GAMME_COL_PASSE, passe)
 
-            xy = SpinCote(decimales=2)
+            xy = SpinCote(decimales=3)
             xy.setRange(0.0, 10.0)
             xy.setValue(float(poste.params.get('offset_xy', 0.0) or 0.0))
             xy.setToolTip("Passe XY: la matière laissée le long du "
                           "contour par cet outil (mm) — un offset "
                           "d'ébauche, que la finition reprend.")
-            xy.editingFinished.connect(
-                lambda w=xy, i=ident: self.gamme_poste_edited.emit(
-                    i, {'params': {'offset_xy': float(w.value())}}))
+            self._emettre_si_change(xy, ident, 'offset_xy')
             _cellule(self._GAMME_COL_XY, xy)
 
             reprise = QCheckBox()
@@ -6373,6 +6379,18 @@ class ParameterFormWidget(QScrollArea):
         _bouton(self._GAMME_COL_CORBEILLE, "delete",
                 "Supprimer ce poste", 'supprimer')
         self._gamme_lignes.append(ident)
+
+    def _emettre_si_change(self, champ, ident: str, cle: str) -> None:
+        """Le réglage d'un poste part quand sa valeur a CHANGÉ: sortir
+        du champ le réécrivait, arrondi à ce que le champ affiche."""
+        derniere = [champ.value()]
+
+        def fini():
+            valeur = float(champ.value())
+            if valeur != derniere[0]:
+                derniere[0] = valeur
+                self.gamme_poste_edited.emit(ident, {'params': {cle: valeur}})
+        champ.editingFinished.connect(fini)
 
     def _gamme_action_rang(self, rang: int, action: str):
         lignes = getattr(self, '_gamme_lignes', [])
@@ -10371,7 +10389,14 @@ class OperationsPanel(QWidget):
             if self.tool_library:
                 op.tool_id = self.tool_library.id_par_article(
                     op_data.get('tool_article', ''),
-                    op_data.get('tool_name', '')) or op.tool_id
+                    op_data.get('tool_name', ''),
+                    op_data.get('tool_id', '')) or op.tool_id
+            # Sa place et son œil: les points étaient gardés, pas le X/Y
+            # d'une poche, qui revenait à l'origine
+            for axe in 'xyz':
+                if axe in op_data:
+                    setattr(op, axe, float(op_data[axe]))
+            op.enabled = bool(op_data.get('enabled', True))
             # Points multi-point du favori (perçages/taraudages)
             fav_points = op_data.get('points', [])
             if fav_points:
@@ -10389,15 +10414,17 @@ class OperationsPanel(QWidget):
                 self.program.operation_count - 1)
         self.code_needs_update.emit()
 
-    def _unique_copy_name(self, base_name: str) -> str:
+    def _unique_copy_name(self, base_name: str, pris=()) -> str:
         """Nom incrémental pour duplication: 'Perçage' → 'Perçage (2)',
-        'Perçage (2)' → 'Perçage (3)'..."""
+        'Perçage (2)' → 'Perçage (3)'... `pris`: les noms des copies
+        du même lot, pas encore dans le programme."""
         m = re.match(r'^(.*?)\s*\((\d+)\)$', base_name)
         root = m.group(1) if m else base_name
         # retirer aussi l'ancien suffixe " (copie)"
         if root.endswith(" (copie)"):
             root = root[:-8]
         existing = {o.name for o in self.program.operations}
+        existing.update(pris)
         n = 2
         while f"{root} ({n})" in existing:
             n += 1
@@ -10452,7 +10479,7 @@ class OperationsPanel(QWidget):
             grid.addWidget(_mini(label), 0, col * 2)
             spin = SpinCote()
             spin.setRange(-9999, 9999)
-            spin.setDecimals(2)
+            spin.setDecimals(3)
             spin.setMaximumWidth(70)
             spin.setValue(pp._wp_spins[key].value())
             spin.editingFinished.connect(
@@ -10465,7 +10492,7 @@ class OperationsPanel(QWidget):
             grid.addWidget(_mini(label), 1, col * 2)
             spin = SpinCote()
             spin.setRange(-9999, 9999)
-            spin.setDecimals(2)
+            spin.setDecimals(3)
             spin.setMaximumWidth(70)
             spin.setValue(pp._wp_spins[key].value())
             spin.editingFinished.connect(
@@ -10568,10 +10595,13 @@ class OperationsPanel(QWidget):
             return
         # la ligne n'est qu'un aperçu du commentaire: le quitter sans y
         # toucher ne le réduit pas à sa première ligne
-        if self._specs_comment.text() == \
-                pp._comment_edit.toPlainText().split('\n')[0]:
+        premiere, saut, suite = \
+            pp._comment_edit.toPlainText().partition('\n')
+        if self._specs_comment.text() == premiere:
             return
-        pp._comment_edit.setPlainText(self._specs_comment.text())
+        # et la changer garde les lignes d'en dessous
+        pp._comment_edit.setPlainText(
+            self._specs_comment.text() + saut + suite)
         pp._on_project_changed()
 
     def _open_params_tab(self):
@@ -10860,6 +10890,8 @@ class OperationsPanel(QWidget):
                 if tool:
                     entry['tool_article'] = tool.article_nr
                     entry['tool_name'] = tool.name
+                    entry['tool_id'] = op.tool_id
+            entry.update(x=op.x, y=op.y, z=op.z, enabled=op.enabled)
             if op.points:
                 entry['points'] = [dict(p) for p in op.points]
             ops_list.append(entry)
@@ -10921,6 +10953,8 @@ class OperationsPanel(QWidget):
             if tool:
                 entry['tool_article'] = tool.article_nr
                 entry['tool_name'] = tool.name
+                entry['tool_id'] = op.tool_id
+        entry.update(x=op.x, y=op.y, z=op.z, enabled=op.enabled)
         if op.points:
             entry['points'] = [dict(p) for p in op.points]
         return entry
@@ -11152,7 +11186,8 @@ class OperationsPanel(QWidget):
         for rang, index in enumerate(indices):
             op = self.program.get_operation(index)
             clone = op.clone()
-            clone.name = self._unique_copy_name(op.name)
+            clone.name = self._unique_copy_name(
+                op.name, [c.name for _i, c in creations])
             gid = getattr(op, 'group_id', '') or ""
             if gid:
                 if gid not in nouveaux_groupes:
@@ -11506,6 +11541,15 @@ class OperationsPanel(QWidget):
         self._flash_status(
             f"{len(ops)} opération(s) copiée(s)")
 
+    @staticmethod
+    def _effectifs_des_ensembles(operations) -> dict:
+        compte: dict = {}
+        for d in operations:
+            gid = d.get('group_id') or ''
+            if gid:
+                compte[gid] = compte.get(gid, 0) + 1
+        return compte
+
     def _on_paste_operations(self):
         """Colle les opérations du presse-papiers après la sélection."""
         import json
@@ -11526,28 +11570,40 @@ class OperationsPanel(QWidget):
         rows = self.op_list.selected_rows()
         insert_at = (max(rows) + 1 if rows
                      else self.program.operation_count)
-        added = 0
+        # un ensemble recollé dans son programme en devient un autre;
+        # un seul de ses membres y reste
+        presents = self._effectifs_des_ensembles(
+            o.to_dict() for o in self.program.operations)
+        nouveaux = {
+            gid: str(uuid.uuid4())[:8]
+            for gid, n in self._effectifs_des_ensembles(entries).items()
+            if n == presents.get(gid)}
+        neuves = []
         for data in entries:
+            data = dict(data)
+            article = data.pop('tool_article', '')
+            nom_outil = data.pop('tool_name', '')
             try:
                 OperationRegistry.get(data.get('operation_type', ''))
             except KeyError:
                 continue        # type inconnu de cette version
             op = OperationInstance.from_dict(data)
             op.id = str(uuid.uuid4())[:8]      # nouvelle identité
-            op.name = self._unique_copy_name(op.name)
+            op.name = self._unique_copy_name(
+                op.name, [o.name for o in neuves])
             # Résoudre l'outil par article dans CETTE bibliothèque
             op.tool_id = ""
             if self.tool_library:
                 op.tool_id = self.tool_library.id_par_article(
-                    data.get('tool_article', ''),
-                    data.get('tool_name', ''))
-            if self._undo_stack:
-                from src.core.undo_commands import AddOperationCommand
-                self._undo_stack.push(AddOperationCommand(
-                    self.program, op, insert_at + added))
-            else:
-                self.program.add_operation(op, insert_at + added)
-            added += 1
+                    article, nom_outil, data.get('tool_id', ''))
+            if op.group_id in nouveaux:
+                op.group_id = nouveaux[op.group_id]
+                if op.group_name:
+                    op.group_name = f"{op.group_name} (copie)"
+            neuves.append(op)
+        added = self.inserer_operations(
+            [(insert_at + i, op) for i, op in enumerate(neuves)],
+            f"Coller {len(neuves)} opération(s)")
         if added:
             self.op_list.select_op(insert_at + added - 1)
             missing = [o.name for o in self.program.operations

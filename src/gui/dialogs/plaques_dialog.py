@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QVBoxLayout, QListWidget,
                                QTableWidget, QTableWidgetItem, QWidget,
                                QFileDialog, QComboBox)
 
-from src.gui.widgets import SpinCote
+from src.gui.widgets import SpinCote, formater_cote
 
 
 class _Apercu(QWidget):
@@ -164,6 +164,9 @@ class DialoguePlaques(QDialog):
         self.hauteur.setValue(p['hauteur'])
         self.epaisseur.setValue(p['epaisseur'])
         self.diametre.setValue(p['diametre_trou'])
+        if self.filetage.findText(p['filetage']) < 0:
+            # hors de la liste: la plaque d'avant y laissait le sien
+            self.filetage.addItem(p['filetage'])
         self.filetage.setCurrentText(p['filetage'])
         self.zero.setText(p['zero'])
         self._contour = p.get('contour') or []
@@ -177,8 +180,10 @@ class DialoguePlaques(QDialog):
     def _ligne(self, x, y) -> None:
         r = self.table.rowCount()
         self.table.insertRow(r)
-        self.table.setItem(r, 0, QTableWidgetItem(f"{x:g}"))
-        self.table.setItem(r, 1, QTableWidgetItem(f"{y:g}"))
+        # « :g » s'arrête à six chiffres: 1234.567 devenait 1234.57
+        for colonne, v in enumerate((x, y)):
+            self.table.setItem(r, colonne, QTableWidgetItem(
+                formater_cote(v, 4)))
 
     def plaque_courante(self) -> Dict:
         from src.core import plaques as pl

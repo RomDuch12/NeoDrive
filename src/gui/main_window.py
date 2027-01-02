@@ -550,7 +550,7 @@ class ParametersPanel(QScrollArea):
         for key, label, value in fields:
             spin = SpinCote()
             spin.setRange(-9999.0, 9999.0)
-            spin.setDecimals(2)
+            spin.setDecimals(3)
             spin.setValue(value)
             spin.setMaximumWidth(80)
             spin.setMaximumHeight(26)
@@ -1763,7 +1763,7 @@ class ParametersPanel(QScrollArea):
                                    ('epaisseur', "Épaisseur Z", 500.0)):
             spin = SpinCote()
             spin.setRange(0.0, maxi)
-            spin.setDecimals(2)
+            spin.setDecimals(3)
             spin.setValue(float(getattr(s, f'brut_{cle}', 0.0) or 0.0))
             spin.setMaximumWidth(80)
             spin.setMaximumHeight(26)
@@ -1785,7 +1785,7 @@ class ParametersPanel(QScrollArea):
         for cle, libelle in (('dx', "X"), ('dy', "Y")):
             spin = SpinCote()
             spin.setRange(-2000.0, 2000.0)
-            spin.setDecimals(2)
+            spin.setDecimals(3)
             spin.setValue(float(getattr(s, f'brut_{cle}', 0.0) or 0.0))
             spin.setMaximumWidth(80)
             spin.setMaximumHeight(26)

@@ -71,8 +71,7 @@ class ToolEditorInline(QWidget):
         form.addRow("Fabricant:", self.vendor_edit)
 
         self.rpm_spin = _Spin()
-        self.rpm_spin.setRange(1000, 60000)
-        self.rpm_spin.setValue(self.tool_data.get('rpm', 40000))
+        self._montrer(self.rpm_spin, 'rpm', 40000, 1000, 60000)
         form.addRow("RPM:", self.rpm_spin)
 
         layout.addLayout(form)
@@ -83,32 +82,23 @@ class ToolEditorInline(QWidget):
         feeds_layout.setSpacing(4)
 
         self.feed_finishing = _Spin()
-        self.feed_finishing.setRange(0, 20000)
-        self.feed_finishing.setValue(
-            self.tool_data.get('feed_finishing', 800))
+        self._montrer(self.feed_finishing, 'feed_finishing', 800, 0, 20000)
         feeds_layout.addRow("Finition:", self.feed_finishing)
 
         self.feed_approach = _Spin()
-        self.feed_approach.setRange(0, 20000)
-        self.feed_approach.setValue(
-            self.tool_data.get('feed_approach', 1000))
+        self._montrer(self.feed_approach, 'feed_approach', 1000, 0, 20000)
         feeds_layout.addRow("Approche:", self.feed_approach)
 
         self.feed_plunge = _Spin()
-        self.feed_plunge.setRange(0, 20000)
-        self.feed_plunge.setValue(
-            self.tool_data.get('feed_plunge', 500))
+        self._montrer(self.feed_plunge, 'feed_plunge', 500, 0, 20000)
         feeds_layout.addRow("Plongée:", self.feed_plunge)
 
         self.feed_ramp = _Spin()
-        self.feed_ramp.setRange(0, 20000)
-        self.feed_ramp.setValue(self.tool_data.get('feed_ramp', 400))
+        self._montrer(self.feed_ramp, 'feed_ramp', 400, 0, 20000)
         feeds_layout.addRow("Rampe:", self.feed_ramp)
 
         self.feed_roughing = _Spin()
-        self.feed_roughing.setRange(0, 20000)
-        self.feed_roughing.setValue(
-            self.tool_data.get('feed_roughing', 400))
+        self._montrer(self.feed_roughing, 'feed_roughing', 400, 0, 20000)
         feeds_layout.addRow("Ébauche:", self.feed_roughing)
 
         feeds_group.setLayout(feeds_layout)
@@ -117,9 +107,8 @@ class ToolEditorInline(QWidget):
         # Prof max et notes
         extra = QFormLayout()
         self.max_depth = _DSpin()
-        self.max_depth.setRange(0, 200)
-        self.max_depth.setDecimals(1)
-        self.max_depth.setValue(self.tool_data.get('max_depth', 15.0))
+        self.max_depth.setDecimals(3)
+        self._montrer(self.max_depth, 'max_depth', 15.0, 0, 200)
         extra.addRow("Prof. max (mm):", self.max_depth)
 
         self.notes_edit = QLineEdit(self.tool_data.get('notes', ''))
@@ -218,6 +207,17 @@ class ToolEditorInline(QWidget):
         layout.addLayout(btn_layout)
         layout.addStretch()
 
+    def _montrer(self, champ, cle: str, defaut, mini, maxi) -> None:
+        """La valeur de la fiche dans son champ. Hors des bornes
+        habituelles, les bornes s'écartent: enregistrer une fiche sans
+        y toucher portait une rotation de 800 à 1000."""
+        try:
+            valeur = type(defaut)(self.tool_data.get(cle, defaut))
+        except (TypeError, ValueError):
+            valeur = defaut
+        champ.setRange(min(mini, valeur), max(maxi, valeur))
+        champ.setValue(valeur)
+
     def _on_save(self):
         self.tool_data = self.get_tool_data()
         self.saved.emit()
@@ -281,12 +281,19 @@ class ToolEditorInline(QWidget):
         conserve = {k: v for k, v in dict(self.tool_data).items()
                     if k not in ('geometry',)}
         conserve.update(self._valeurs_du_formulaire())
-        conserve['geometry'] = self.geometrie()
-        try:
-            conserve['diameter'] = float(
-                conserve['geometry'].get('Diameter') or 0.0)
-        except (TypeError, ValueError):
-            pass
+        avant = dict(self.tool_data.get('geometry') or {})
+        # une cote sans champ ici (version plus récente) est gardée
+        conserve['geometry'] = {
+            **{k: v for k, v in avant.items()
+               if k not in self._geom_widgets}, **self.geometrie()}
+        diametre = conserve['geometry'].get('Diameter')
+        if diametre or avant.get('Diameter'):
+            # un Ø saisi, ou effacé à la main; une fiche qui n'a que
+            # son `diameter` le garde (il passait à 0)
+            try:
+                conserve['diameter'] = float(diametre or 0.0)
+            except (TypeError, ValueError):
+                pass
         return conserve
 
     def _valeurs_du_formulaire(self) -> dict:

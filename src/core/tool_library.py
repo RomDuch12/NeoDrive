@@ -552,11 +552,19 @@ class ToolLibrary:
                 jumeau = jumeau or tool
         return jumeau
 
-    def id_par_article(self, article_nr: str, nom: str = '') -> str:
+    def id_par_article(self, article_nr: str, nom: str = '',
+                       tool_id: str = '') -> str:
         """L'identifiant de l'outil qu'une opération copiée ou mise en
         favori portait: même article ET même nom (un jumeau « avances
         DATRON » a l'article de sa fiche), sinon l'article — la fiche
-        d'abord —, sinon le nom seul, pour un outil sans article."""
+        d'abord —, sinon le nom seul, pour un outil sans article.
+        `tool_id`: l'identifiant d'origine, qui départage deux fiches de
+        mêmes article et nom; ailleurs il peut désigner autre chose, il
+        ne suffit donc pas."""
+        meme = self.tools.get(tool_id) if tool_id else None
+        if meme is not None and meme.name == nom and \
+                (meme.article_nr or '') == (article_nr or ''):
+            return tool_id
         sans_jumeau = jumeau = ''
         for tid, tool in self.tools.items():
             if (tool.article_nr or '') != (article_nr or ''):
