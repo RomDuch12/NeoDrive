@@ -4244,9 +4244,10 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return False
-        op.params['filepath'] = path
-        self.program.operation_updated.emit(idx)
-        self.program._mark_modified()
+        from src.core.undo_commands import ModifyOperationCommand
+        self.undo_stack.push(ModifyOperationCommand(
+            self.program, idx, {'params': op.params},
+            {'params': {**op.params, 'filepath': path}}))
         self._regenerate_code()
         self._log_action(f"« {fn} » → opération « {op.name} »")
         return True
@@ -4389,8 +4390,9 @@ class MainWindow(QMainWindow):
             # l'image selon les réglages du PNG (la matière à son
             # opacité); l'ancienne vue iso à défaut
             image = self.image_3d_reglee(self.params_panel.reglages_png())
-            (image if image is not None else self._image_3d(tri, col)
-             ).save(base + ".png")
+            self._ecrire_png(
+                image if image is not None else self._image_3d(tri, col),
+                base + ".png")
             ecrits.append(base + ".png")
         return ecrits
 
@@ -4407,6 +4409,13 @@ class MainWindow(QMainWindow):
         image = vue.grab().toImage()
         vue.deleteLater()
         return image
+
+    @staticmethod
+    def _ecrire_png(image, chemin: str) -> None:
+        """L'image dans ce fichier, ou une erreur: `save` rend
+        seulement False, et l'ancienne image passait pour la neuve."""
+        if not image.save(chemin, "PNG"):
+            raise OSError(f"Écriture impossible: {chemin}")
 
     def image_visu_machine(self, chemin_png: str, genre: str = '2d') -> str:
         """Écrit l'aperçu du programme pour la machine: '2d' le plan du
@@ -4429,7 +4438,7 @@ class MainWindow(QMainWindow):
                 raise ValueError("rien à montrer en 3D: ni coupe ni pièce "
                                  "STEP")
         if genre == '3d':
-            image_3d.save(chemin_png)
+            self._ecrire_png(image_3d, chemin_png)
             return chemin_png
         if genre == '2d3d' and image_3d is not None and image_2d is not None \
                 and not image_2d.isNull():
@@ -4444,7 +4453,7 @@ class MainWindow(QMainWindow):
             p.drawImage(0, 0, image_2d)
             p.drawImage(image_2d.width(), 0, droite)
             p.end()
-            tout.save(chemin_png)
+            self._ecrire_png(tout, chemin_png)
         return chemin_png
 
     def image_2d_reglee(self, chemin_png: str, reglages: dict) -> str:
@@ -4555,9 +4564,12 @@ class MainWindow(QMainWindow):
         ancien = self.params_panel._app_settings.get('png_export')
         self.params_panel._app_settings['png_export'] = reglages
         try:
-            chemin = os.path.join(tempfile.mkdtemp(), "apercu.png")
-            self.image_visu_machine(chemin, self.params_panel.visu_machine())
-            return QImage(chemin)
+            with tempfile.TemporaryDirectory(
+                    ignore_cleanup_errors=True) as dossier:
+                chemin = os.path.join(dossier, "apercu.png")
+                self.image_visu_machine(
+                    chemin, self.params_panel.visu_machine())
+                return QImage(chemin)
         finally:
             if ancien is None:
                 self.params_panel._app_settings.pop('png_export', None)

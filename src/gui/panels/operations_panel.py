@@ -8808,9 +8808,7 @@ class OperationsPanel(QWidget):
             item.setData(_FavStarDelegate.TYPE_ROLE, op.operation_type)
             item.setData(
                 _FavStarDelegate.DXF_ROLE,
-                op.operation_type in ("gravure_2d5", "evidement_2d5",
-                                      "contour_2d5", "gamme_gravure",
-                                      "trace", "ebavurage"))
+                op.operation_type in self._TYPES_A_DESSIN)
             if not op.enabled:
                 item.setForeground(QColor(COLORS['text_muted']))
             else:
@@ -11928,7 +11926,7 @@ class OperationsPanel(QWidget):
             for key in self._TOOL_SPEC_KEYS:
                 if source.params.get(key, 0) != op.params.get(key, 0):
                     changed = True
-                op.params[key] = source.params.get(key, 0)
+                    op.params[key] = source.params.get(key, 0)
             n += 1 if changed else 0
         return n
 
@@ -12065,6 +12063,14 @@ class OperationsPanel(QWidget):
         # Paramètres métier
         op.params.update(params)
 
+        # Ce que l'opération partage avec son ensemble (le dessin d'une
+        # gamme, l'outil et ses vitesses) part aussi chez les autres:
+        # l'annulation doit les reprendre tous
+        voisins = [] if not op.group_id else [
+            (autre, {'tool_id': autre.tool_id, 'params': dict(autre.params)})
+            for autre in self.program.operations
+            if autre is not op and autre.group_id == op.group_id]
+
         # Tête de gamme: le dessin et le champ vont à tous les postes
         if op.operation_type == "gamme_gravure":
             from src.operations.gamme_gravure import GammeGravure
@@ -12133,10 +12139,26 @@ class OperationsPanel(QWidget):
                 and self._undo_snapshot.get('id') == op.id
                 and self._undo_snapshot != new_snapshot):
             from src.core.undo_commands import ModifyOperationCommand
-            self._undo_stack.push(ModifyOperationCommand(
-                self.program, self._current_index,
-                self._undo_snapshot, new_snapshot,
-                skip_first_redo=True))
+            suivis = [(autre, avant) for autre, avant in voisins
+                      if autre.tool_id != avant['tool_id']
+                      or autre.params != avant['params']]
+            if suivis:
+                self._undo_stack.beginMacro(
+                    f"Modifier {op.name} et son ensemble")
+            try:
+                for autre, avant in suivis:
+                    self._undo_stack.push(ModifyOperationCommand(
+                        self.program, self.program.operations.index(autre),
+                        avant, {'tool_id': autre.tool_id,
+                                'params': autre.params},
+                        skip_first_redo=True))
+                self._undo_stack.push(ModifyOperationCommand(
+                    self.program, self._current_index,
+                    self._undo_snapshot, new_snapshot,
+                    skip_first_redo=True))
+            finally:
+                if suivis:
+                    self._undo_stack.endMacro()
         self._undo_snapshot = new_snapshot
 
         # Garde de réentrance: éviter que _on_operation_updated_external
@@ -12159,6 +12181,10 @@ class OperationsPanel(QWidget):
         self._update_list_item_text(self._current_index)
         self.code_needs_update.emit()
 
+    #: les opérations dont la ligne porte le bouton du dessin
+    _TYPES_A_DESSIN = ("gravure_2d5", "evidement_2d5", "contour_2d5",
+                       "gamme_gravure", "trace", "ebavurage")
+
     def _update_list_item_text(self, index: int):
         """Met à jour le texte d'un seul item sans reconstruire toute la liste."""
         op = self.program.get_operation(index)
@@ -12169,6 +12195,8 @@ class OperationsPanel(QWidget):
         if row < 0:
             return          # membre d'un ensemble replié
         display = f"{index+1}. {op.name}{self._estimate_suffix(op)}"
+        if op.operation_type == "gamme_gravure":
+            display = f"{index+1}. {op.name} — tableau"
         if not op.enabled:
             display = f"[OFF] {display}"
         if getattr(op, 'group_id', ''):
@@ -12190,9 +12218,7 @@ class OperationsPanel(QWidget):
             item.setData(_FavStarDelegate.STAR_ROLE, True)
             item.setData(
                 _FavStarDelegate.DXF_ROLE,
-                op.operation_type in ("gravure_2d5", "evidement_2d5",
-                                      "contour_2d5", "gamme_gravure",
-                                      "trace"))
+                op.operation_type in self._TYPES_A_DESSIN)
             # Couleur cohérente avec _refresh_list (état enabled)
             if not op.enabled:
                 item.setForeground(QColor(COLORS['text_muted']))

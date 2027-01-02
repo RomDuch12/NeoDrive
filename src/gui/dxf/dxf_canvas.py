@@ -7488,6 +7488,17 @@ class DxfCanvas(QGraphicsView):
     #: échelles normalisées proposées (mm dessin : mm papier)
     _PRINT_SCALES = (0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 50)
 
+    @staticmethod
+    def _peintre(sortie, filepath: str) -> QPainter:
+        """Un peintre sur ce fichier. Resté ouvert dans une visionneuse,
+        il ne s'écrit pas: Qt le disait tout bas, et l'export
+        annonçait un succès devant l'ancienne version."""
+        painter = QPainter()
+        if not painter.begin(sortie):
+            raise RuntimeError(f"Écriture impossible: {filepath} "
+                               "(ouvert dans un autre logiciel ?)")
+        return painter
+
     def print_a4(self, filepath: str, landscape: bool = False,
                  scale: float = 0.0, margin_mm: float = 12.0,
                  title: str = "", couleurs: str = 'papier') -> float:
@@ -7530,7 +7541,7 @@ class DxfCanvas(QGraphicsView):
             used = next((s for s in self._PRINT_SCALES if s >= need),
                         need)
 
-        painter = QPainter(writer)
+        painter = self._peintre(writer, filepath)
         # Même traitement que le PNG: sans lui, les traits clairs du
         # thème sombre sont invisibles sur le papier blanc
         state = self._begin_output_style(
@@ -8116,7 +8127,7 @@ class DxfCanvas(QGraphicsView):
         gen.setDescription(
             f"Dessin NeoDrive - {rect.width():.1f} x "
             f"{rect.height():.1f} mm")
-        painter = QPainter(gen)
+        painter = self._peintre(gen, filepath)
         etat = self._begin_output_style(
             getattr(self, '_output_line_px', 1.0), couleurs)
         try:
