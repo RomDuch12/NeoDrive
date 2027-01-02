@@ -246,6 +246,9 @@ class DxfCanvas(QGraphicsView):
         #: polylignes se déplace d'un bloc.
         self._groupes: Dict[str, List[QGraphicsItem]] = {}
         self._groupe_de: Dict[int, str] = {}
+        #: les membres d'un groupe avant la dernière suppression qui l'a
+        #: touché (pour le refaire entier à l'annulation)
+        self._membres_avant: Dict[str, List[QGraphicsItem]] = {}
         self._detected_circles: List[Dict] = []
         self._grid_items: List[QGraphicsItem] = []
         # Métadonnées par item (pour sélection et détection)
@@ -649,6 +652,11 @@ class DxfCanvas(QGraphicsView):
         self._item_metadata.clear()
         self._centres_en_plus.clear()
         self._attaches.clear()
+        # les groupes aussi: ils vont par identité, et un tracé du
+        # dessin suivant peut reprendre celle d'un disparu
+        self._groupes.clear()
+        self._groupe_de.clear()
+        self._membres_avant.clear()
         self._item_layer.clear()
         self._item_source = {}
         self._imports_dxf = []
@@ -3537,6 +3545,17 @@ class DxfCanvas(QGraphicsView):
         self._extend_scene_rect()
         return item
 
+    def poser_annotation(self, texte: str, x: float, y: float,
+                         hauteur: float = 5.0, attache_a=None):
+        """`add_text`, annulable: le geste de l'utilisateur. Sans lui,
+        Ctrl+Z défaisait le geste d'avant et laissait le texte."""
+        from src.gui.dxf.canvas_undo import TracerCommande
+        item = self.add_text(texte, x, y, hauteur=hauteur,
+                             attache_a=attache_a)
+        if item is not None:
+            self._pile_undo.push(TracerCommande(self, item, "annotation"))
+        return item
+
     #: hauteur de référence pour mesurer une police, en points
     _POLICE_REFERENCE = 200.0
 
@@ -3858,13 +3877,21 @@ class DxfCanvas(QGraphicsView):
             else:
                 return None
             chemin = item.mapToScene(chemin)
-            couleur = item.pen().color().name()
+            # (surlignée, elle prête son vrai pinceau)
+            couleur = (self._original_pens.get(id(item))
+                       or item.pen()).color().name()
         except RuntimeError:
             return None
         if chemin.isEmpty():
             return None
-        return {'genre': 'chemin', 'calque': calque,
-                'chemin': chemin, 'couleur': couleur}
+        decrit = {'genre': 'chemin', 'calque': calque,
+                  'chemin': chemin, 'couleur': couleur}
+        # un perçage copié reste un perçage
+        marque = self._item_metadata.get(id(item))
+        if marque is not None and marque.get('radius'):
+            decrit['marque'] = (marque['x'], -marque['y'], marque['radius'],
+                                marque.get('entity_type', 'CIRCLE'))
+        return decrit
 
     def copier_selection(self) -> int:
         """Met la sélection au presse-papiers. Rend le compte."""
@@ -3919,16 +3946,24 @@ class DxfCanvas(QGraphicsView):
                 continue
             chemin = QTransform.fromTranslate(
                 decalage, -decalage).map(entree['chemin'])
-            item = self._scene.addPath(
-                chemin, QPen(QColor(entree.get('couleur', "#f9e2af")),
-                             0.2))
-            if calque == 'drawn':
-                centre = chemin.boundingRect().center()
-                self._poser_entite_dessinee(
-                    item, centre.x(), centre.y(), 0, "COPIE",
-                    annuler=False)
+            stylo = QPen(QColor(entree.get('couleur', "#f9e2af")), 0.2)
+            boite = chemin.boundingRect()
+            marque = entree.get('marque')
+            if marque and marque[3] == 'CIRCLE' and abs(
+                    boite.width() - boite.height()) < 1e-6:
+                item = self._scene.addEllipse(boite, stylo)
             else:
-                self._register_item(item, calque)
+                item = self._scene.addPath(chemin, stylo)
+            for drapeau in (QGraphicsItem.GraphicsItemFlag.ItemIsMovable,
+                            QGraphicsItem.GraphicsItemFlag.ItemIsSelectable):
+                item.setFlag(drapeau, True)
+            self._register_item(item, calque)
+            if marque:
+                centre, marqueurs = self._register_drawn_center(
+                    marque[0] + decalage, marque[1] - decalage, *marque[2:],
+                    emettre=False)
+                self._item_metadata[id(item)] = centre
+                self.attacher(item, *marqueurs)
             poses.append(item)
         if not poses:
             return 0
@@ -3940,8 +3975,11 @@ class DxfCanvas(QGraphicsView):
         self._extend_scene_rect()
         self.selection_changed.emit(len(self.selection_courante()))
         self.entity_info.emit(f"{len(poses)} entité(s) collée(s)")
-        from src.gui.dxf.canvas_undo import AjouterCommande
-        self._pile_undo.push(AjouterCommande(self, poses, "Coller"))
+        from src.gui.dxf.canvas_undo import EchangerCommande
+        # (retirer les seules entités laissait leurs centres: « DXF to
+        # Op » aurait percé une copie annulée)
+        self._pile_undo.push(EchangerCommande(self, [], poses, "Coller"))
+        self.circles_detected.emit(self._detected_circles)
         return len(poses)
 
     # ──── Groupes de tracés ────
@@ -3953,10 +3991,12 @@ class DxfCanvas(QGraphicsView):
         groupe, le déplacer demande de toutes les reprendre, et une
         seule oubliée reste en arrière."""
         import uuid
+        from src.gui.dxf.canvas_undo import GroupesCommande
         membres = [i for i in self.selection_courante()
                    if id(i) in self._item_layer]
         if len(membres) < 2:
             return 0
+        avant = self._etat_groupes()
         # Un groupe qui en absorbe un autre reprend tous ses membres
         anciens = {self._groupe_de.get(id(i)) for i in membres}
         for cle in anciens:
@@ -3969,6 +4009,8 @@ class DxfCanvas(QGraphicsView):
         self._groupes[cle] = membres
         for membre in membres:
             self._groupe_de[id(membre)] = cle
+        self._pile_undo.push(GroupesCommande(
+            self, avant, self._etat_groupes(), "Grouper"))
         self.entity_info.emit(
             f"{len(membres)} entités groupées — elles se déplacent "
             f"ensemble")
@@ -3979,12 +4021,24 @@ class DxfCanvas(QGraphicsView):
         cles = {self._groupe_de.get(id(i))
                 for i in self.selection_courante()}
         cles.discard(None)
+        avant = self._etat_groupes()
         for cle in cles:
             for membre in self._groupes.pop(cle, []):
                 self._groupe_de.pop(id(membre), None)
         if cles:
+            from src.gui.dxf.canvas_undo import GroupesCommande
+            self._pile_undo.push(GroupesCommande(
+                self, avant, self._etat_groupes(), "Dégrouper"))
             self.entity_info.emit(f"{len(cles)} groupe(s) défait(s)")
         return len(cles)
+
+    def _etat_groupes(self) -> dict:
+        return {cle: list(m) for cle, m in self._groupes.items()}
+
+    def _poser_groupes(self, etat: dict) -> None:
+        self._groupes = {cle: list(m) for cle, m in etat.items()}
+        self._groupe_de = {id(i): cle for cle, m in self._groupes.items()
+                           for i in m}
 
     def groupe_de(self, item) -> str:
         """Clé du groupe d'une entité, vide si elle est seule."""
@@ -5321,6 +5375,8 @@ class DxfCanvas(QGraphicsView):
         # second serait rendu sans son lien
         groupes_avant = {id(i): self._groupe_de.get(id(i), "")
                          for i in a_effacer}
+        for cle in set(groupes_avant.values()) - {""}:
+            self._membres_avant[cle] = list(self._groupes.get(cle, []))
         for item in a_effacer:
             iid = id(item)
             pen = self._original_pens.pop(iid, None)
@@ -5413,6 +5469,14 @@ class DxfCanvas(QGraphicsView):
         # Un groupe défait par la suppression se refait: rendre les
         # entités sans leur lien serait les rendre à moitié
         for cle, membres in groupes_rendus.items():
+            # avec ceux qui étaient restés: rendre un seul membre ne
+            # refaisait pas le groupe, en rendre deux l'y réduisait
+            rendus_ids = set(map(id, membres))
+            membres = membres + [
+                m for m in self._membres_avant.get(cle, [])
+                if id(m) not in rendus_ids
+                and id(m) in self._item_layer
+                and self._groupe_de.get(id(m), cle) == cle]
             if len(membres) >= 2:
                 self._groupes[cle] = membres
                 for membre in membres:

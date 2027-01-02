@@ -79,19 +79,20 @@ class PlaceCommande(_CommandeCanvas):
         self._canvas._poser_places(self._apres)
 
 
-class AjouterCommande(_CommandeCanvas):
-    """Ajout d'entités (coller): undo les retire, redo les remet."""
+class GroupesCommande(_CommandeCanvas):
+    """Des entités groupées ou dégroupées."""
 
-    def __init__(self, canvas, items, texte="Coller"):
-        super().__init__(f"{texte} {len(items)} entité(s)")
+    def __init__(self, canvas, avant: dict, apres: dict, texte: str):
+        super().__init__(texte)
         self._canvas = canvas
-        self._items = list(items)
+        self._avant = avant
+        self._apres = apres
 
     def undo(self):
-        self._canvas._retirer_items_simple(self._items)
+        self._canvas._poser_groupes(self._avant)
 
     def _refaire(self):
-        self._canvas._rajouter_items_simple(self._items)
+        self._canvas._poser_groupes(self._apres)
 
 
 class TracerCommande(_CommandeCanvas):

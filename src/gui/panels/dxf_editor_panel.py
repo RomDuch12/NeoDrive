@@ -2794,7 +2794,7 @@ class DxfEditorPanel(QWidget):
         # Un repère posé SUR une entité la désigne: il lui est
         # rattaché et la suivra dans ses déplacements
         porteuse = self.canvas.entite_sous(x, y)
-        item = self.canvas.add_text(
+        item = self.canvas.poser_annotation(
             texte.strip(), x, y, hauteur=self._hauteur_texte,
             attache_a=porteuse)
         if item is not None:
@@ -2823,7 +2823,7 @@ class DxfEditorPanel(QWidget):
             return
         centre = self.canvas.mapToScene(
             self.canvas.viewport().rect().center())
-        item = self.canvas.add_text(
+        item = self.canvas.poser_annotation(
             texte.strip(), centre.x(), -centre.y(), hauteur=hauteur)
         if item is not None:
             self.canvas._scene.clearSelection()
