@@ -964,7 +964,15 @@ class DxfCanvas(QGraphicsView):
         """Le rectangle de la GÉOMÉTRIE d'une entité, en scène — sans
         l'épaisseur du trait, que `sceneBoundingRect` compte."""
         try:
-            if isinstance(item, (QGraphicsRectItem, QGraphicsEllipseItem)):
+            if isinstance(item, QGraphicsEllipseItem):
+                # tournée, elle ne remplit pas son rectangle tourné
+                r, t = item.rect(), item.sceneTransform()
+                c = t.map(r.center())
+                a, b = r.width() / 2.0, r.height() / 2.0
+                dx = math.hypot(a * t.m11(), b * t.m21())
+                dy = math.hypot(a * t.m12(), b * t.m22())
+                return QRectF(c.x() - dx, c.y() - dy, 2 * dx, 2 * dy)
+            if isinstance(item, QGraphicsRectItem):
                 return item.mapRectToScene(item.rect())
             if isinstance(item, QGraphicsLineItem):
                 ligne = item.line()
@@ -4159,14 +4167,17 @@ class DxfCanvas(QGraphicsView):
 
     def emprise_de(self, items) -> Optional[QRectF]:
         """Le rectangle qui contient ces entités (visibles), en
-        coordonnées de scène — None s'il n'y en a aucune."""
+        coordonnées de scène — None s'il n'y en a aucune. La géométrie
+        seule: l'épaisseur du trait faussait les cotes et le centre."""
         emprise = None
         for item in items:
             try:
                 if not item.isVisible():
                     continue
-                r = item.sceneBoundingRect()
             except RuntimeError:
+                continue
+            r = self._rectangle_de_scene(item)
+            if r is None:
                 continue
             emprise = r if emprise is None else emprise.united(r)
         return emprise
@@ -4513,8 +4524,10 @@ class DxfCanvas(QGraphicsView):
             if meta:
                 centers.append(meta)
             else:
-                # Fallback: centre du bounding rect
-                rect = item.sceneBoundingRect()
+                # Fallback: centre de l'emprise
+                rect = self._rectangle_de_scene(item)
+                if rect is None:
+                    continue
                 centers.append({
                     'x': rect.center().x(),
                     'y': -rect.center().y(),
@@ -7342,7 +7355,8 @@ class DxfCanvas(QGraphicsView):
         # Émettre les spécifications de l'entité sélectionnée (T5)
         if self._selected_items:
             item = self._selected_items[-1]  # dernière sélectionnée
-            rect = item.sceneBoundingRect()
+            rect = (self._rectangle_de_scene(item)
+                    or item.sceneBoundingRect())
             # Coordonnées scène → DXF (y est inversé: scene_y = -dxf_y)
             xmin, xmax = rect.left(), rect.right()
             ymin_scene, ymax_scene = rect.top(), rect.bottom()

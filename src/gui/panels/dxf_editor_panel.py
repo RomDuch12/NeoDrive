@@ -1668,7 +1668,8 @@ class DxfEditorPanel(QWidget):
         source = getattr(self.canvas, '_item_source', {})
         for item in self.canvas._dxf_items:
             if source.get(id(item)) == cle:
-                boite = boite.united(item.sceneBoundingRect())
+                boite = boite.united(
+                    self.canvas._rectangle_de_scene(item) or QRectF())
         if boite.isEmpty():
             return ""
         return f": {boite.width():.1f} × {boite.height():.1f} mm"
@@ -2847,13 +2848,10 @@ class DxfEditorPanel(QWidget):
             self.info_label.setText(
                 "F2 : sélectionnez d'abord quelque chose")
             return
-        boite_englobante = None
-        for item in items:
-            rect = item.mapToScene(
-                item.boundingRect()).boundingRect()
-            boite_englobante = (rect if boite_englobante is None
-                                else boite_englobante.united(rect))
-        if boite_englobante is None or boite_englobante.isEmpty():
+        # la géométrie, pas le trait affiché: un cercle demandé à
+        # 20 mm sortait à 19,05
+        boite_englobante = self.canvas.emprise_de(items)
+        if boite_englobante is None or boite_englobante.isNull():
             return
         titre = (f"{len(items)} élément(s) sélectionné(s)"
                  if len(items) > 1 else "Élément sélectionné")
@@ -2875,10 +2873,7 @@ class DxfEditorPanel(QWidget):
                 self.canvas.tourner_items(items, angle, centre)
             vise = dialogue.centre_vise()
             if vise is not None:
-                apres = None
-                for item in items:
-                    r = item.mapToScene(item.boundingRect()).boundingRect()
-                    apres = r if apres is None else apres.united(r)
+                apres = self.canvas.emprise_de(items)
                 dx = vise[0] - apres.center().x()
                 dy = (-vise[1]) - apres.center().y()
                 # Par le canvas: ce qui appartient aux entités (centre

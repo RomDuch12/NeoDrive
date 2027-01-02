@@ -36,7 +36,9 @@ class RedimensionnerDialog(QDialog):
             """L'unité va dans l'étiquette: DANS le champ, elle entre
             dans la sélection et il faut la contourner."""
             widget = SpinCote()
-            widget.setRange(mini, maxi)
+            # une cote hors bornes serait ramenée dedans: le dessin
+            # changeait de taille sans qu'on touche à rien
+            widget.setRange(min(mini, valeur), max(maxi, valeur))
             widget.setValue(valeur)
             return widget
 
@@ -138,8 +140,19 @@ class RedimensionnerDialog(QDialog):
 
     def facteurs(self) -> tuple:
         """(fx, fy) — les facteurs d'échelle retenus."""
-        fx = (self.w_x.value() / self.w0) if self.w0 else 1.0
-        fy = (self.w_y.value() / self.h0) if self.h0 else 1.0
+        def facteur(champ, base):
+            # un champ laissé tel quel (arrondi au µm) n'étire rien
+            if not base or champ.value() == round(base, 3):
+                return 1.0
+            return champ.value() / base
+        fx, fy = facteur(self.w_x, self.w0), facteur(self.w_y, self.h0)
+        if self.proportions.isChecked():
+            # le grand côté commande quand les deux champs se suivent:
+            # l'arrondi du petit déformait le dessin
+            grand = fx if self.w0 >= self.h0 else fy
+            if (abs(self.w0 * (fx - grand)) < 0.0011
+                    and abs(self.h0 * (fy - grand)) < 0.0011):
+                fx = fy = grand
         return fx, fy
 
     def rotation(self) -> float:
