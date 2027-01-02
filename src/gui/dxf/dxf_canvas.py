@@ -421,6 +421,7 @@ class DxfCanvas(QGraphicsView):
                 except RuntimeError:
                     pass
                 source.pop(id(item), None)
+                self._oublier_des_groupes(item)
                 self._item_layer.pop(id(item), None)
                 if item in self._selected_items:
                     self._selected_items.remove(item)
@@ -442,6 +443,8 @@ class DxfCanvas(QGraphicsView):
                                 if id(m) not in croix]
         self._imports_dxf = [i for i in getattr(self, '_imports_dxf', [])
                              if i['cle'] != cle]
+        if self._contraintes:
+            self._dessiner_glyphes()
         self.circles_detected.emit(self._detected_circles)
         self.viewport().update()
         return n
@@ -657,6 +660,10 @@ class DxfCanvas(QGraphicsView):
         self._groupes.clear()
         self._groupe_de.clear()
         self._membres_avant.clear()
+        # et les contraintes, avec leurs symboles
+        self._contraintes = []
+        self._choix_contrainte = []
+        self._dessiner_glyphes()
         self._item_layer.clear()
         self._item_source = {}
         self._imports_dxf = []
@@ -4353,6 +4360,8 @@ class DxfCanvas(QGraphicsView):
         self._extend_scene_rect()
         if self._poignees:
             self._maj_poignees()
+        if self._contraintes:
+            self._dessiner_glyphes()
         self._scene.update()
         if self._detected_circles:
             self.circles_detected.emit(self._detected_circles)
@@ -5406,6 +5415,8 @@ class DxfCanvas(QGraphicsView):
                                 if id(m) not in vus]
         if self._oter_centres(partis):
             self.circles_detected.emit(self._detected_circles)
+        if self._contraintes:
+            self._dessiner_glyphes()
         return lot
 
     def _retirer_lot(self, lot):
@@ -5432,6 +5443,8 @@ class DxfCanvas(QGraphicsView):
             partis += self._centres_en_plus.get(id(item), [])
         if self._oter_centres(partis):
             self.circles_detected.emit(self._detected_circles)
+        if self._contraintes:
+            self._dessiner_glyphes()
         self._selected_items.clear()
         self._scene.clearSelection()
         self.selection_changed.emit(0)
@@ -5443,7 +5456,12 @@ class DxfCanvas(QGraphicsView):
             lot = [lot]
         rendus = []
         groupes_rendus = {}
+        ouverts = {i['cle'] for i in getattr(self, '_imports_dxf', [])}
+        source = getattr(self, '_item_source', {})
         for entree in lot:
+            # effacée, puis son import fermé: elle ne revient pas seule
+            if source.get(id(entree[0]), None) not in ouverts | {None}:
+                continue
             # Les lots d'avant les groupes n'ont que six champs
             (item, pen, was_in_dxf, center, layer, attaches,
              groupe) = (entree + ("",))[:7]
@@ -5483,6 +5501,8 @@ class DxfCanvas(QGraphicsView):
                     self._groupe_de[id(membre)] = cle
         if self._remettre_centres(rendus):
             self.circles_detected.emit(self._detected_circles)
+        if self._contraintes:
+            self._dessiner_glyphes()
         self.entity_info.emit(
             f"{len(lot)} entité(s) rendue(s)")
 
@@ -6485,9 +6505,19 @@ class DxfCanvas(QGraphicsView):
         """Une contrainte de plus, et le dessin résolu. Rend vrai si
         toutes les contraintes sont tenues."""
         from src.core import contraintes as ct
+        from src.gui.dxf.canvas_undo import ContraintesCommande
+        avant = list(self._contraintes)
         self._contraintes.append({'genre': genre, 'refs': list(refs),
                                   'valeur': valeur})
-        ok, reste = self.resoudre_contraintes()
+        # Ctrl+Z reprend la contrainte AVEC le dessin: impossible à
+        # tenir et pourtant annulée, elle déformait le geste suivant
+        self._pile_undo.beginMacro(ct.NOMS[genre])
+        try:
+            self._pile_undo.push(ContraintesCommande(
+                self, avant, self._contraintes, ct.NOMS[genre]))
+            ok, reste = self.resoudre_contraintes()
+        finally:
+            self._pile_undo.endMacro()
         self.entity_info.emit(
             f"{ct.NOMS[genre]}" + (f" = {valeur:g}" if valeur is not None
                                    else "")
@@ -6503,16 +6533,16 @@ class DxfCanvas(QGraphicsView):
         """Résout toutes les contraintes et pose le dessin qui en sort
         (un geste annulable). Rend (tenu ?, écart restant)."""
         from src.core import contraintes as ct
-        self._contraintes = [c for c in self._contraintes
-                             if all(self._vivant(r[0]) for r in c['refs'])]
-        if not self._contraintes:
+        # (celles d'une entité supprimée attendent: l'annulation la rend)
+        actives = self._contraintes_actives()
+        if not actives:
             self._dessiner_glyphes()
             return True, 0.0
         s = ct.Systeme()
         carte_pt = {}
         carte_c = {}
         items = []
-        for c in self._contraintes:
+        for c in actives:
             for r in c['refs']:
                 if r[0] not in items:
                     items.append(r[0])
@@ -6529,7 +6559,7 @@ class DxfCanvas(QGraphicsView):
                     carte_pt[(id(item), k)] = carte_pt[(id(item), jum[0])]
                 else:
                     carte_pt[(id(item), k)] = s.point(p.x(), p.y())
-        for c in self._contraintes:
+        for c in actives:
             genre, refs = c['genre'], c['refs']
             voulus = ct.GENRES[genre][0]
             sys_refs = []
@@ -6583,6 +6613,111 @@ class DxfCanvas(QGraphicsView):
             self._maj_poignees()
         return ok, reste
 
+    def _contraintes_actives(self) -> list:
+        return [c for c in self._contraintes
+                if all(self._vivant(r[0]) for r in c['refs'])]
+
+    def _suivre_contraintes(self, item, avant, texte: str) -> int:
+        """Un sommet de plus ou de moins décale les suivants: chaque
+        contrainte retrouve SON point ou SON côté par sa place; celle
+        dont le côté n'existe plus part. Rend le nombre de parties."""
+        if not self._contraintes_de(item):
+            return 0
+        from src.core import contraintes as ct
+        from src.gui.dxf.canvas_undo import ContraintesCommande
+
+        def points(chemin):
+            return [(round(chemin.elementAt(k).x, 9),
+                     round(chemin.elementAt(k).y, 9))
+                    for k in range(chemin.elementCount())]
+        vieux, neufs = points(avant), points(item.path())
+        sortie = []
+        for c in self._contraintes:
+            refs = []
+            for quoi, r in zip(ct.GENRES[c['genre']][0], c['refs']):
+                if r[0] is item and quoi != 'cercle':
+                    n = 2 if quoi == 'ligne' else 1
+                    cible = vieux[r[1]:r[1] + n]
+                    k = next((k for k in range(len(neufs) - n + 1)
+                              if len(cible) == n
+                              and neufs[k:k + n] == cible), None)
+                    if k is None:
+                        break
+                    r = (r[0], k)
+                refs.append(r)
+            else:
+                sortie.append({**c, 'refs': refs})
+        parties = len(self._contraintes) - len(sortie)
+        commande = ContraintesCommande(self, self._contraintes, sortie,
+                                       texte)
+        self._contraintes = sortie
+        self._pile_undo.push(commande)
+        self._dessiner_glyphes()
+        return parties
+
+    def _retoucher_sommets(self, item, avant, apres, texte: str) -> None:
+        """La forme change de sommets: un geste annulable, contraintes
+        et centre compris."""
+        from src.gui.dxf.canvas_undo import GeometrieCommande
+        self._poser_geometrie(item, apres)
+        self._pile_undo.beginMacro(texte)
+        try:
+            self._pile_undo.push(GeometrieCommande(
+                self, item, avant, QPainterPath(apres), texte))
+            parties = self._suivre_contraintes(item, avant, texte)
+        finally:
+            self._pile_undo.endMacro()
+        suite = (f" — {parties} contrainte(s) de ce côté retirée(s)"
+                 if parties else "")
+        self.entity_info.emit(f"{texte}{suite} — Ctrl+Z pour revenir")
+
+    def _recentrer(self, item) -> None:
+        """Le centre détecté d'une entité dont la FORME a changé, sa
+        croix et son rayon."""
+        centres = self._centres_lies(item)
+        if len(centres) != 1:
+            return
+        marque = centres[0]
+        x, y = marque['x'], marque['y']
+        neuf = {}
+        try:
+            cercle = self._cercle_item(item)
+            if cercle is not None:
+                x, y = cercle[0].x(), -cercle[0].y()
+                if marque.get('radius'):
+                    neuf['radius'] = cercle[1] * math.sqrt(abs(
+                        item.sceneTransform().determinant()))
+            else:
+                pts = [(p.x(), -p.y())
+                       for p in self._segments_item(item) or []]
+                if len(pts) < 2:
+                    return
+                ferme = len(pts) > 3 and math.dist(pts[0], pts[-1]) < 1e-9
+                if ferme:
+                    pts = pts[:-1]
+                if ferme and marque.get('radius'):
+                    x, y, neuf['radius'] = _least_squares_circle(pts)
+                    suite = list(zip(pts, pts[1:] + pts[:1]))
+                    tour = sum(math.dist(a, b) for a, b in suite)
+                    aire = abs(sum(a[0] * b[1] - b[0] * a[1]
+                                   for a, b in suite)) / 2.0
+                    neuf['circularity'] = min(
+                        4 * math.pi * aire / tour ** 2, 1.0) if tour else 0.0
+                else:
+                    x = sum(p[0] for p in pts) / len(pts)
+                    y = sum(p[1] for p in pts) / len(pts)
+        except RuntimeError:
+            return
+        dx, dy = x - marque['x'], y - marque['y']
+        marque.update(neuf, x=x, y=y)
+        for compagnon in self._attaches.get(id(item), []):
+            try:
+                if compagnon.data(0) == 'marqueur_centre':
+                    compagnon.moveBy(dx, -dy)
+            except RuntimeError:
+                continue
+        self.circles_detected.emit(self._detected_circles)
+
     def _geometrie_ou_rect(self, item):
         if isinstance(item, QGraphicsEllipseItem):
             return QRectF(item.rect())
@@ -6597,6 +6732,10 @@ class DxfCanvas(QGraphicsView):
 
     def effacer_contraintes(self) -> int:
         n = len(self._contraintes)
+        if n:
+            from src.gui.dxf.canvas_undo import ContraintesCommande
+            self._pile_undo.push(ContraintesCommande(
+                self, self._contraintes, [], "Effacer les contraintes"))
         self._contraintes = []
         self._choix_contrainte = []
         self._dessiner_glyphes()
@@ -6622,7 +6761,7 @@ class DxfCanvas(QGraphicsView):
         if not self.glyphes_visibles:
             return
         decalages = {}
-        for c in self._contraintes:
+        for c in self._contraintes_actives():
             r = c['refs'][0]
             try:
                 cercle = self._cercle_item(r[0])
@@ -7066,12 +7205,8 @@ class DxfCanvas(QGraphicsView):
                 sous.append(([q for _i, q in pts], ferme))
         if not fait:
             return False
-        from src.gui.dxf.canvas_undo import GeometrieCommande
-        apres = self._chemin_depuis(sous)
-        self._poser_geometrie(item, apres)
-        self._pile_undo.push(GeometrieCommande(
-            self, item, avant, QPainterPath(apres), "Supprimer un sommet"))
-        self.entity_info.emit("Sommet supprimé — Ctrl+Z pour revenir")
+        self._retoucher_sommets(item, avant, self._chemin_depuis(sous),
+                                "Supprimer un sommet")
         return True
 
     def ajouter_sommet(self, scene_pos: QPointF) -> bool:
@@ -7110,12 +7245,8 @@ class DxfCanvas(QGraphicsView):
             if i == s_i:
                 liste.insert(j + 1, proj)
             neuf.append((liste, ferme))
-        from src.gui.dxf.canvas_undo import GeometrieCommande
-        apres = self._chemin_depuis(neuf)
-        self._poser_geometrie(item, apres)
-        self._pile_undo.push(GeometrieCommande(
-            self, item, avant, QPainterPath(apres), "Ajouter un sommet"))
-        self.entity_info.emit("Sommet ajouté — glissez sa poignée")
+        self._retoucher_sommets(item, avant, self._chemin_depuis(neuf),
+                                "Ajouter un sommet")
         return True
 
     def booleen_selection(self, operation: str):
@@ -7354,6 +7485,8 @@ class DxfCanvas(QGraphicsView):
             self._extend_scene_rect()
             if self._poignees:
                 self._maj_poignees()      # les poignées suivent
+            if self._contraintes:
+                self._dessiner_glyphes()
         if centres_bouges:
             # « DXF to Op » travaille sur ces centres: ils doivent
             # suivre, sinon on percerait à l'ancienne place

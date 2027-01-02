@@ -188,12 +188,39 @@ class GeometrieCommande(_CommandeCanvas):
         self._item = item
         self._avant = avant
         self._apres = apres
+        # le centre détecté suit la forme: « DXF to Op » perçait un
+        # cercle retouché à son ancien diamètre
+        self._places_avant = canvas._places_de([item])
+        canvas._recentrer(item)
+        self._places_apres = canvas._places_de([item])
 
     def undo(self):
         self._canvas._poser_geometrie(self._item, self._avant)
+        self._canvas._poser_places(self._places_avant)
 
     def _refaire(self):
         self._canvas._poser_geometrie(self._item, self._apres)
+        self._canvas._poser_places(self._places_apres)
+
+
+class ContraintesCommande(_CommandeCanvas):
+    """La liste des contraintes a changé (ajout, effacement)."""
+
+    def __init__(self, canvas, avant: list, apres: list, texte: str):
+        super().__init__(texte)
+        self._canvas = canvas
+        self._avant = list(avant)
+        self._apres = list(apres)
+
+    def _poser(self, liste):
+        self._canvas._contraintes = list(liste)
+        self._canvas._dessiner_glyphes()
+
+    def undo(self):
+        self._poser(self._avant)
+
+    def _refaire(self):
+        self._poser(self._apres)
 
 
 class EchangerCommande(_CommandeCanvas):
