@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QLineF
 from PySide6.QtGui import (
     QPen, QBrush, QColor, QPainter, QPainterPath, QFont,
-    QWheelEvent, QMouseEvent, QKeyEvent, QTransform, QUndoStack
+    QWheelEvent, QMouseEvent, QKeyEvent, QKeySequence, QTransform,
+    QUndoStack
 )
 from typing import Optional, List, Tuple, Dict
 # ezdxf n'est chargé qu'à la 1re ouverture/export DXF: son import
@@ -142,6 +143,9 @@ class _CosmeticScene(QGraphicsScene):
 
 class DxfCanvas(QGraphicsView):
     """Vue/scène DXF avec zoom, pan, grille, et coordonnées."""
+
+    #: la touche qui cadre tout le dessin (page Raccourcis)
+    touche_cadrer = QKeySequence("F")
 
     coordinate_picked = Signal(float, float)  # x, y en coordonnées DXF
     mouse_position = Signal(float, float)  # position souris en coords DXF
@@ -5249,7 +5253,7 @@ class DxfCanvas(QGraphicsView):
             # F8: ortho (90°), comme partout en DAO
             self.set_ortho(0.0 if self._ortho_pas else 90.0)
             self.ortho_change.emit(self._ortho_pas)
-        elif event.key() == Qt.Key.Key_F:
+        elif QKeySequence(event.keyCombination()) == self.touche_cadrer:
             self.fit_all()
         elif (event.key() == Qt.Key.Key_Z and
               event.modifiers() & Qt.KeyboardModifier.ControlModifier):

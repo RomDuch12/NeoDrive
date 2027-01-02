@@ -117,16 +117,27 @@ def _proche(nom: str, noms: Set[str]) -> str:
     return proches[0] if proches else ''
 
 
-def _lignes_utiles(code: str) -> List[str]:
+def _lignes_utiles(code: str, ouvertes: Optional[list] = None
+                   ) -> List[str]:
     """Les lignes sans commentaires ni contenu de chaîne (réduites à
     ""), au même numéro: `# …`, `<-- … -->`, annotations `@ … @` (sur
     une ligne, ou `@image:` … `@`), chaînes sur plusieurs lignes (un
     `message="…"` de Dialog). Une ligne sans aucun de ces signes passe
-    telle quelle: un programme de 400 000 lignes se lit en un instant."""
+    telle quelle: un programme de 400 000 lignes se lit en un instant.
+
+    `ouvertes` reçoit le numéro des lignes où s'ouvre une annotation que
+    rien ne referme: elle s'arrête à la suivante (ou au programme), au
+    lieu de faire taire le contrôle jusqu'au bout du fichier."""
+    from src.core.sim_cycles import REPRISE_ANNOTATION
     out = []
+    debut_note = 0
     etat = None             # None, 'chaine', 'bloc', 'note'
     note_chaine = False     # une chaîne dans une annotation
-    for ligne in code.split('\n'):
+    for rang, ligne in enumerate(code.split('\n'), start=1):
+        if etat == 'note' and REPRISE_ANNOTATION.match(ligne):
+            etat = None
+            if ouvertes is not None:
+                ouvertes.append(debut_note)
         if etat is None and not _SIGNES.search(ligne):
             # au plus un commentaire, sans chaîne avant lui
             k = ligne.find('#')
@@ -173,6 +184,7 @@ def _lignes_utiles(code: str) -> List[str]:
                 continue
             if debut and c == '@':
                 etat, note_chaine, debut = 'note', False, False
+                debut_note = rang
                 i += 1
                 continue
             if debut and ligne.startswith('<--', i):
@@ -189,6 +201,8 @@ def _lignes_utiles(code: str) -> List[str]:
                 morceaux.append(c)
             i += 1
         out.append(''.join(morceaux).rstrip())
+    if etat == 'note' and ouvertes is not None:
+        ouvertes.append(debut_note)
     return out
 
 
@@ -205,7 +219,13 @@ def controler(code: str, verifier_fichiers: bool = True,
     # l'essentiel du fichier: de ceux-là, seule la ligne « $$$ » compte
     m = re.search(r'^\$\$\$', code, re.M)
     debut_seq = code.count('\n', 0, m.start()) if m else len(brutes)
-    lignes = _lignes_utiles('\n'.join(brutes[:debut_seq]))
+    ouvertes: List[int] = []
+    lignes = _lignes_utiles('\n'.join(brutes[:debut_seq]), ouvertes)
+    for n in ouvertes:
+        constats.append(Constat(
+            ERREUR, n, "l'annotation « "
+            f"{brutes[n - 1].strip()[:40]} » n'est jamais refermée (il "
+            "manque « \" @ » à la fin)"))
 
     declarees: Dict[str, int] = {}          # sequence NOM → ligne
     modules: Dict[str, tuple] = {}          # usermodule NOM → (ligne, chemin)

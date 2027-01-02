@@ -1381,9 +1381,10 @@ class ParametersPanel(QScrollArea):
         QMessageBox.information(
             self, "Importer",
             f"{len(fait['fichiers'])} fichier(s) importé(s); les anciens "
-            f"sont dans\n{fait['sauvegarde']}\n\nCertains réglages "
-            "(thème, fenêtre) ne prennent effet qu'au prochain "
-            "démarrage.")
+            f"sont dans\n{fait['sauvegarde']}\n\nLes réglages importés "
+            "servent dès maintenant, mais la page Paramètres ne les "
+            "affichera qu'au prochain démarrage (le thème et la fenêtre "
+            "aussi).")
 
     def appliquer_donnees_importees(self, fichiers) -> None:
         """Ce qui peut se recharger à chaud: la bibliothèque d'outils,
@@ -1396,6 +1397,8 @@ class ParametersPanel(QScrollArea):
                 pass
         if 'app_settings.json' in fichiers:
             try:
+                self._reglages_affiches = {**self._releve_reglages(),
+                                           **self._releve_outils_defaut()}
                 self._app_settings = self._load_app_settings()
                 self._regler_chemins_machine()
             except Exception:
@@ -1409,8 +1412,16 @@ class ParametersPanel(QScrollArea):
             if 'default_params.json' in fichiers:
                 try:
                     panneau._default_params.load()
+                    self._rebuild_defaults_form()
                 except Exception:
                     pass
+        if 'brut_templates.json' in fichiers:
+            self._recharger_bruts()
+        if 'workpiece_templates.json' in fichiers:
+            self._reload_wp_templates()
+        raccourcis = getattr(fenetre, 'shortcuts_panel', None)
+        if 'shortcuts.json' in fichiers and raccourcis is not None:
+            raccourcis.recharger()
 
     def ordre_categories(self) -> list:
         """Ordre courant des catégories, complété des nouvelles."""
@@ -2028,74 +2039,100 @@ class ParametersPanel(QScrollArea):
         self._echelle_note.setText(
             f"{voulue} %: au prochain démarrage de NeoDrive.")
 
-    def _on_app_settings_changed(self):
-        """Sauvegarde les paramètres app."""
-        self._app_settings['path_replace_from'] = self._path_from.text()
-        self._app_settings['path_replace_to'] = self._path_to.text()
-        self._regler_chemins_machine()
-        self._app_settings['default_programs_dir'] = self._prog_dir.text()
-        self._app_settings['default_exports_dir'] = self._export_dir.text()
-        self._app_settings['default_dxf_dir'] = self._dxf_dir_edit.text()
+    def _releve_reglages(self) -> dict:
+        """Ce que la page affiche, réglage par réglage."""
+        r = {}
+        r['path_replace_from'] = self._path_from.text()
+        r['path_replace_to'] = self._path_to.text()
+        r['default_programs_dir'] = self._prog_dir.text()
+        r['default_exports_dir'] = self._export_dir.text()
+        r['default_dxf_dir'] = self._dxf_dir_edit.text()
         if hasattr(self, '_avance_max_spin'):
-            self._app_settings['avance_max'] = float(
+            r['avance_max'] = float(
                 self._avance_max_spin.value())
         if hasattr(self, '_rpm_max_spin'):
-            self._app_settings['rpm_max'] = float(self._rpm_max_spin.value())
-        self._app_settings['closed_tabs_keep'] = (
+            r['rpm_max'] = float(self._rpm_max_spin.value())
+        r['closed_tabs_keep'] = (
             self._closed_tabs_spin.value())
-        self._app_settings['safe_z_height'] = self._safe_z_spin.value()
-        if hasattr(self, '_safe_rapid_z_label'):
-            self._update_safe_rapid_label()
-        self._app_settings['smoothing'] = self._smoothing_cb.isChecked()
+        r['safe_z_height'] = self._safe_z_spin.value()
+        r['smoothing'] = self._smoothing_cb.isChecked()
         if hasattr(self, '_col_anim_spin'):
-            self._app_settings['column_anim_ms'] = int(
+            r['column_anim_ms'] = int(
                 self._col_anim_spin.value())
         if hasattr(self, '_legend_hm_cb'):
-            voulue = self._legend_hm_cb.isChecked()
-            if voulue != self._app_settings.get('legend_hors_matiere',
-                                                False):
-                self._app_settings['legend_hors_matiere'] = voulue
-                self._appliquer_legende_hors_matiere()
-        self._app_settings['smoothing_deviation'] = (
+            r['legend_hors_matiere'] = self._legend_hm_cb.isChecked()
+        r['smoothing_deviation'] = (
             self._smoothing_deviation.value())
-        self._app_settings['smoothing_angle'] = self._smoothing_angle.value()
-        self._app_settings['smoothing_kink'] = self._smoothing_kink.value()
-        self._app_settings['dynamic'] = int(self._dynamic_spin.value())
-        self._app_settings['stroke_rapid_z'] = int(
+        r['smoothing_angle'] = self._smoothing_angle.value()
+        r['smoothing_kink'] = self._smoothing_kink.value()
+        r['dynamic'] = int(self._dynamic_spin.value())
+        r['stroke_rapid_z'] = int(
             self._stroke_rapid_z_spin.value())
-        self._app_settings['stroke_cutting_z'] = int(
+        r['stroke_cutting_z'] = int(
             self._stroke_cutting_z_spin.value())
-        self._app_settings['material'] = (
+        r['material'] = (
             self._material_combo.currentData() or "")
         if hasattr(self, '_png_bg_combo'):
-            self._app_settings['png_background'] = (
+            r['png_background'] = (
                 self._png_bg_combo.currentData() or "#b8b8b8")
         if hasattr(self, '_export_dessin_combo'):
-            self._app_settings['export_dessin'] = (
+            r['export_dessin'] = (
                 self._export_dessin_combo.currentData() or "aucun")
         if hasattr(self, '_visu_combo'):
-            self._app_settings['visu_machine'] = (
+            r['visu_machine'] = (
                 self._visu_combo.currentData() or "2d")
         if hasattr(self, '_calculs_3d_combo'):
-            self._app_settings['calculs_3d'] = (
+            r['calculs_3d'] = (
                 self._calculs_3d_combo.currentData() or "temps_reel")
-        self._app_settings['feed_multiplier'] = self._feed_mult_spin.value()
-        self._app_settings['rpm_multiplier'] = self._rpm_mult_spin.value()
-        self._app_settings['rpm_limit'] = int(self._rpm_limit_spin.value())
-        self._app_settings['feed_limit'] = int(
+        r['feed_multiplier'] = self._feed_mult_spin.value()
+        r['rpm_multiplier'] = self._rpm_mult_spin.value()
+        r['rpm_limit'] = int(self._rpm_limit_spin.value())
+        r['feed_limit'] = int(
             self._feed_limit_spin.value())
-        self._app_settings['auto_group'] = (
+        r['auto_group'] = (
             self._auto_group_cb.isChecked())
         for key, cb in getattr(self, '_datron_checks', {}).items():
-            self._app_settings[key] = cb.isChecked()
+            r[key] = cb.isChecked()
+        return r
+
+    #: ce que la page affichait quand une archive a remplacé les
+    #: réglages: elle ne les relit qu'au prochain démarrage
+    _reglages_affiches = None
+
+    def _changes_seuls(self, releve: dict) -> dict:
+        """Les réglages que l'utilisateur vient de toucher. Après l'import
+        d'une archive la page montre encore les anciens: les réécrire
+        tous, au premier réglage venu, effaçait ceux de l'archive."""
+        avant = self._reglages_affiches
+        if avant is None:
+            return releve
+        neufs = {k: v for k, v in releve.items()
+                 if k not in avant or avant[k] != v}
+        avant.update(releve)
+        return neufs
+
+    def _releve_outils_defaut(self) -> dict:
+        return {f'default_tool_{cat_key}': combo.currentData() or ""
+                for cat_key, combo in getattr(
+                    self, '_default_tool_combos', {}).items()}
+
+    def _on_app_settings_changed(self):
+        """Sauvegarde les paramètres app."""
+        neufs = self._changes_seuls(self._releve_reglages())
+        legende = bool(self._app_settings.get('legend_hors_matiere', False))
+        self._app_settings.update(neufs)
+        self._regler_chemins_machine()
+        if hasattr(self, '_safe_rapid_z_label'):
+            self._update_safe_rapid_label()
+        if bool(self._app_settings.get('legend_hors_matiere',
+                                       False)) != legende:
+            self._appliquer_legende_hors_matiere()
         self.save_app_settings()
 
     def _on_default_tool_changed(self):
         """Sauvegarde les outils par défaut par catégorie."""
-        if hasattr(self, '_default_tool_combos'):
-            for cat_key, combo in self._default_tool_combos.items():
-                self._app_settings[f'default_tool_{cat_key}'] = (
-                    combo.currentData() or "")
+        self._app_settings.update(
+            self._changes_seuls(self._releve_outils_defaut()))
         self.save_app_settings()
 
     def get_default_tool_article(self, op_type: str) -> str:
@@ -2261,8 +2298,39 @@ class ParametersPanel(QScrollArea):
 
 # ──── Panneau Raccourcis (onglet col3) ────
 
+#: les touches que le dessin et l'éditeur de code se gardent
+TOUCHES_FIXES = ('Ctrl+1', 'Ctrl+2', 'Ctrl+3', 'Ctrl+Shift+Z', 'Ctrl+C',
+                 'Ctrl+X', 'Ctrl+V', 'Ctrl+A', 'Ctrl+G', 'Ctrl+Shift+G',
+                 'Ctrl+F', 'F2', 'F3', 'F8', 'Alt+W', 'Esc', 'Return',
+                 'Enter', 'Tab', 'Backspace', 'Left', 'Right', 'Up',
+                 'Down', 'Space')
+_TOUCHES_FR = {'suppr': 'Delete', 'maj': 'Shift', 'échap': 'Esc',
+               'echap': 'Esc', 'entrée': 'Return', 'entree': 'Return',
+               'espace': 'Space', 'origine': 'Home', 'fin': 'End',
+               'inser': 'Insert', 'control': 'Ctrl'}
+
+
+def normaliser_raccourci(texte: str):
+    """« ctrl+maj+s » → « Ctrl+Shift+S »; "" si vide (aucune touche),
+    None si ce n'est pas un raccourci."""
+    texte = str(texte or '').strip()
+    if not texte:
+        return ""
+    texte = '+'.join(_TOUCHES_FR.get(m.strip().lower(), m.strip())
+                     for m in texte.split('+')) if texte != '+' else texte
+    seq = QKeySequence.fromString(
+        texte, QKeySequence.SequenceFormat.PortableText)
+    if seq.count() != 1 or seq[0].key() in (Qt.Key.Key_unknown,
+                                            Qt.Key(0)):
+        return None
+    return seq.toString(QKeySequence.SequenceFormat.PortableText) or None
+
+
 class ShortcutsPanel(QScrollArea):
     """Onglet raccourcis clavier dans la colonne 3."""
+
+    #: {action: touches}, à chaque changement
+    raccourcis_changes = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2297,8 +2365,19 @@ class ShortcutsPanel(QScrollArea):
         from src.core.fichiers_surs import lire_json
         stored = lire_json(self._shortcuts_path, {})
         if isinstance(stored, dict):
-            defaults.update(stored)
+            # un nom d'action d'une ancienne version, une touche
+            # illisible: la touche d'origine reste
+            defaults.update({
+                a: t for a, t in stored.items() if a in defaults
+                and isinstance(t, str)
+                and normaliser_raccourci(t) is not None})
         return defaults
+
+    def recharger(self) -> None:
+        """Relit le fichier (une archive vient de le remplacer)."""
+        self._shortcuts = self._load_shortcuts()
+        self._fill_table()
+        self.raccourcis_changes.emit(self.get_shortcuts())
 
     def _save_shortcuts(self):
         try:
@@ -2346,6 +2425,11 @@ class ShortcutsPanel(QScrollArea):
         self._table.cellChanged.connect(self._on_shortcut_changed)
         layout.addWidget(self._table, stretch=1)
 
+        #: ce qu'a donné la dernière saisie
+        self._message = QLabel("")
+        self._message.setWordWrap(True)
+        layout.addWidget(self._message)
+
         # Bouton reset
         reset_btn = QPushButton("Réinitialiser les raccourcis")
         reset_btn.clicked.connect(self._on_reset)
@@ -2373,14 +2457,35 @@ class ShortcutsPanel(QScrollArea):
         shortcut_item = self._table.item(row, 1)
         if action_item and shortcut_item:
             action = action_item.text()
-            new_shortcut = shortcut_item.text().strip()
-            self._shortcuts[action] = new_shortcut
-            self._save_shortcuts()
+            voulu = shortcut_item.text()
+            neuf = normaliser_raccourci(voulu)
+            pris = next((a for a, t in self._shortcuts.items()
+                         if neuf and a != action
+                         and normaliser_raccourci(t) == neuf), None)
+            if neuf is None:
+                dit = f"« {voulu.strip()} » n'est pas un raccourci"
+            elif neuf in {normaliser_raccourci(t)
+                          for t in TOUCHES_FIXES}:
+                dit = f"{neuf} est réservé (dessin, éditeur, colonnes)"
+            elif pris:
+                dit = f"{neuf} sert déjà à « {pris} »"
+            else:
+                dit = (f"{action}: {neuf}" if neuf
+                       else f"{action}: plus de raccourci")
+                self._shortcuts[action] = neuf
+                self._save_shortcuts()
+                self.raccourcis_changes.emit(self.get_shortcuts())
+            self._table.blockSignals(True)
+            shortcut_item.setText(self._shortcuts[action])
+            self._table.blockSignals(False)
+            self._message.setText(dit)
 
     def _on_reset(self):
         self._shortcuts = self._default_shortcuts()
         self._save_shortcuts()
         self._fill_table()
+        self._message.setText("Raccourcis d'origine")
+        self.raccourcis_changes.emit(self.get_shortcuts())
 
     def get_shortcuts(self) -> dict:
         return dict(self._shortcuts)
@@ -3249,36 +3354,51 @@ class MainWindow(QMainWindow):
 
     def _setup_shortcuts(self):
         """Configure les raccourcis clavier globaux."""
-        QShortcut(QKeySequence("Ctrl+N"), self, self._on_new)
-        QShortcut(QKeySequence("Ctrl+O"), self, self._on_open)
-        QShortcut(QKeySequence("Ctrl+S"), self, self._on_save)
-        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self._on_save_as)
-        QShortcut(QKeySequence("Ctrl+E"), self, self._on_export_simpl)
-        QShortcut(QKeySequence("Ctrl+B"), self, self._on_browse)
-        QShortcut(QKeySequence("Ctrl+T"), self, self._on_tool_manager)
-        QShortcut(QKeySequence("F11"), self, self._toggle_fullscreen)
-        # Suppr: ce qu'on a choisi en dernier — une opération, ou
-        # des entités du canvas
-        QShortcut(QKeySequence("Delete"), self,
-                  self.supprimer_selon_le_dernier_choix)
-        QShortcut(QKeySequence("Ctrl+D"), self,
-                  self.operations_panel._on_duplicate)
-        QShortcut(QKeySequence("Ctrl+Shift+E"), self,
-                  self._on_toggle_current_op)
-        QShortcut(QKeySequence("F5"), self, self._regenerate_code)
+        actions = {
+            'Nouveau': self._on_new,
+            'Ouvrir': self._on_open,
+            'Enregistrer': self._on_save,
+            'Enregistrer sous': self._on_save_as,
+            'Exporter SimPl': self._on_export_simpl,
+            'Parcourir': self._on_browse,
+            'Outils': self._on_tool_manager,
+            'Plein écran': self._toggle_fullscreen,
+            # Suppr: ce qu'on a choisi en dernier — une opération, ou
+            # des entités du canvas
+            'Supprimer opération': self.supprimer_selon_le_dernier_choix,
+            'Dupliquer opération': self.operations_panel._on_duplicate,
+            'Activer/Désactiver op.': self._on_toggle_current_op,
+            'Régénérer code': self._regenerate_code,
+            # Undo/Redo « par volet »: Ctrl+Z/Y agit sur le DESSIN quand
+            # le canvas a le focus, sur les OPÉRATIONS sinon. (Le
+            # raccourci fenêtre intercepte avant le widget: on route
+            # donc ici.)
+            'Undo': lambda: self._undo_du_volet_actif(False),
+            'Redo': lambda: self._undo_du_volet_actif(True),
+        }
+        #: {action de la page Raccourcis: son QShortcut}
+        self._raccourcis = {nom: QShortcut(QKeySequence(), self, fait)
+                            for nom, fait in actions.items()}
+        self.appliquer_raccourcis(self.shortcuts_panel.get_shortcuts())
+        self.shortcuts_panel.raccourcis_changes.connect(
+            self.appliquer_raccourcis)
         # Colonnes: replier/déplier
         for index in (0, 1, 2):
             QShortcut(QKeySequence(f"Ctrl+{index + 1}"), self,
                       lambda i=index: self.basculer_colonne(i))
-        # Undo/Redo « par volet »: Ctrl+Z/Y agit sur le DESSIN quand le
-        # canvas a le focus, sur les OPÉRATIONS sinon. (Le raccourci
-        # fenêtre intercepte avant le widget: on route donc ici.)
-        QShortcut(QKeySequence("Ctrl+Z"), self,
-                  lambda: self._undo_du_volet_actif(False))
-        QShortcut(QKeySequence("Ctrl+Y"), self,
-                  lambda: self._undo_du_volet_actif(True))
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self,
                   lambda: self._undo_du_volet_actif(True))
+
+    def appliquer_raccourcis(self, touches: dict) -> None:
+        """Les touches de la page Raccourcis, sans redémarrer."""
+        def sequence(nom):
+            return QKeySequence.fromString(
+                normaliser_raccourci(touches.get(nom, '')) or '',
+                QKeySequence.SequenceFormat.PortableText)
+        for nom, raccourci in self._raccourcis.items():
+            raccourci.setKey(sequence(nom))
+        # une touche du dessin seul: elle se tape aussi dans les champs
+        self.dxf_panel.canvas.touche_cadrer = sequence('Fit vue DXF')
 
     def _canvas_a_le_focus(self) -> bool:
         """Le canvas du dessin (ou son viewport) a-t-il le focus ?"""
@@ -3856,6 +3976,12 @@ class MainWindow(QMainWindow):
         self.program.clear()
         if self.undo_stack is not None:
             self.undo_stack.clear()
+        if 0 <= self._active_tab_index < len(self._program_tabs):
+            # le .SimPl d'où il venait et son dernier export ne sont pas
+            # ceux du programme qui arrive
+            onglet = self._program_tabs[self._active_tab_index]
+            onglet.pop('last_export_code', None)
+            onglet.pop('chemin_simpl', None)
 
     def _refresh_tab_titles(self, *args):
         """Rafraîchit les onglets programmes: couleur par onglet et
@@ -4986,6 +5112,9 @@ class MainWindow(QMainWindow):
         """Double-clic sur un onglet → édition inline avec QLineEdit overlay."""
         if index < 0 or index >= len(self._program_tabs):
             return
+        # l'onglet lui-même: son rang change s'il est glissé, ou si un
+        # autre se ferme, pendant la saisie
+        onglet = self._program_tabs[index]
         rect = self._prog_tabbar.tabRect(index)
         edit = QLineEdit(self._prog_tabbar)
         edit.setText(self._program_tabs[index]["name"])
@@ -4998,7 +5127,7 @@ class MainWindow(QMainWindow):
             new_name = edit.text().strip()
             edit.deleteLater()
             if new_name:
-                self._program_tabs[index]["name"] = new_name
+                onglet["name"] = new_name
                 self._refresh_tab_titles()
 
         edit.editingFinished.connect(_finish)
@@ -5621,6 +5750,12 @@ class MainWindow(QMainWindow):
             self.program.settings = new_prog.settings
             for op in new_prog.operations:
                 self.program.add_operation(op)
+            # l'onglet prend le nom du .SimPl: il gardait celui du
+            # programme remplacé, et l'export le proposait
+            self._update_prog_tab_name("")
+            self._program_tabs[self._active_tab_index]['name'] = \
+                os.path.splitext(os.path.basename(filepath))[0]
+            self._refresh_tab_titles()
             self._retenir_chemin_simpl(filepath)
             self.params_panel.refresh_from_model()
             self.operations_panel.refresh_specs_fields()
@@ -5682,24 +5817,44 @@ class MainWindow(QMainWindow):
         s.author = strip_accents(s.author)
         keys = ('message', 'caption', 'text', 'prefix', 'label',
                 'var_name')
+        import copy
+        from src.core.undo_commands import ModifyOperationCommand
+        pile = self.undo_stack
+        if pile is not None:
+            pile.beginMacro("Retirer les accents")
         for idx, op in enumerate(self.program.operations):
             changed = False
+            params = copy.deepcopy(op.params)
             for key in keys:
-                val = op.params.get(key)
+                val = params.get(key)
                 if isinstance(val, str) and strip_accents(val) != val:
-                    op.params[key] = strip_accents(val)
+                    params[key] = strip_accents(val)
                     changed = True
-            for field in op.params.get('fields') or []:
+            for field in params.get('fields') or []:
                 for key in ('label', 'var', 'unit'):
                     val = field.get(key)
                     if isinstance(val, str) \
                             and strip_accents(val) != val:
                         field[key] = strip_accents(val)
                         changed = True
-            if changed:
+            if not changed:
+                continue
+            if pile is not None:
+                pile.push(ModifyOperationCommand(
+                    self.program, idx, {'params': op.params},
+                    {'params': params}))
+            else:
+                op.params = params
                 self.program.operation_updated.emit(idx)
+        if pile is not None:
+            pile.endMacro()
         self.program._mark_modified()
         self.params_panel.refresh_from_model()
+        # le formulaire ouvert montrait encore l'ancien texte, et le
+        # remettait à la première retouche
+        formulaire = self.operations_panel.param_form
+        if formulaire._current_op is not None:
+            formulaire.load_operation(formulaire._current_op)
 
     def _confirmer_structure(self, code: str) -> bool:
         """Le contrôle de structure (src.core.controle_simpl) du code tel
@@ -5751,6 +5906,16 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.Yes:
                 filepath = os.path.join(
                     os.path.dirname(filepath), default_name)
+                # ce nom-là, l'explorateur ne l'a pas demandé
+                if os.path.exists(filepath) and QMessageBox.question(
+                        self, "Touche de fonction",
+                        f"« {default_name} » existe déjà dans ce dossier. "
+                        "Le remplacer ?",
+                        QMessageBox.StandardButton.Yes |
+                        QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) \
+                        != QMessageBox.StandardButton.Yes:
+                    return
         try:
             SimPlExporter.export(
                 self.program, self.tool_library, filepath,

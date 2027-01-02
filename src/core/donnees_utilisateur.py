@@ -22,7 +22,7 @@ from src.core.tool_library import get_base_dir
 FICHIERS = ('tools.json', 'app_settings.json', 'default_params.json',
             'favorites.json', 'gammes.json', 'workpiece_templates.json',
             'materials.json', 'shortcuts.json', 'probe_presets.json',
-            'ebavurage.json')
+            'ebavurage.json', 'brut_templates.json')
 
 #: nom de la carte d'identité de l'archive
 MANIFESTE = 'neodrive_donnees.json'
@@ -30,6 +30,9 @@ MANIFESTE = 'neodrive_donnees.json'
 #: les dessins des outils (DXF, STEP), annexés à tools.json: ils
 #: voyagent avec lui, dans ce sous-dossier de data/ et de l'archive
 DOSSIER_DESSINS = 'outils'
+#: les modèles de programme (« Sauver template »)
+DOSSIER_TEMPLATES = 'templates'
+_TEMPLATE = re.compile(r'^templates/([^/\\:]+\.ndpt)$', re.I)
 _EXTENSIONS_DESSINS = ('.dxf', '.step', '.stp')
 #: les fiches d'outils (un dossier par outil: dessin, fiche JSON,
 #: photos du webshop). Les originaux des photos (6000 px, ~2 Mo
@@ -91,6 +94,15 @@ def fiches_presentes(dossier: Optional[str] = None) -> List[str]:
     return sortie
 
 
+def templates_presents(dossier: Optional[str] = None) -> List[str]:
+    """Les modèles de programme de data/templates (noms de fichiers)."""
+    d = os.path.join(dossier or dossier_data(), DOSSIER_TEMPLATES)
+    if not os.path.isdir(d):
+        return []
+    return sorted(f for f in os.listdir(d) if f.lower().endswith('.ndpt')
+                  and os.path.isfile(os.path.join(d, f)))
+
+
 def exporter(chemin_zip: str, dossier: Optional[str] = None) -> List[str]:
     """Écrit le .zip; rend la liste des fichiers emportés (les
     dessins d'outils partent aussi, sous outils/, avec tools.json)."""
@@ -98,7 +110,11 @@ def exporter(chemin_zip: str, dossier: Optional[str] = None) -> List[str]:
     fichiers = presents(dossier)
     dessins = dessins_presents(dossier) if 'tools.json' in fichiers else []
     fiches = fiches_presentes(dossier) if 'tools.json' in fichiers else []
+    modeles = templates_presents(dossier)
     with zipfile.ZipFile(chemin_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for nom in modeles:
+            zf.write(os.path.join(dossier, DOSSIER_TEMPLATES, nom),
+                     f"{DOSSIER_TEMPLATES}/{nom}")
         for nom in fichiers:
             zf.write(os.path.join(dossier, nom), nom)
         for nom in dessins:
@@ -111,7 +127,7 @@ def exporter(chemin_zip: str, dossier: Optional[str] = None) -> List[str]:
             'type': 'neodrive_donnees', 'version': 1,
             'date': datetime.now().isoformat(timespec='seconds'),
             'fichiers': fichiers, 'dessins': len(dessins),
-            'fiches': len(fiches)},
+            'fiches': len(fiches), 'templates': len(modeles)},
             ensure_ascii=False, indent=2))
     return fichiers
 
@@ -163,6 +179,20 @@ def importer(chemin_zip: str, dossier: Optional[str] = None,
         for nom in fichiers:
             with open(os.path.join(dossier, nom), 'wb') as f:
                 f.write(zf.read(nom))
+        for entree in zf.namelist() if seulement is None else ():
+            # les modèles de programme: ceux du poste qui portent un
+            # autre nom restent
+            m = _TEMPLATE.match(entree)
+            if not m:
+                continue
+            cible = os.path.join(dossier, DOSSIER_TEMPLATES, m.group(1))
+            os.makedirs(os.path.dirname(cible), exist_ok=True)
+            if os.path.isfile(cible):
+                garde = os.path.join(sauvegarde, DOSSIER_TEMPLATES)
+                os.makedirs(garde, exist_ok=True)
+                shutil.copy2(cible, garde)
+            with open(cible, 'wb') as f:
+                f.write(zf.read(entree))
         if 'tools.json' in fichiers:
             # les dessins annexés à tools.json: un nom de fichier nu,
             # jamais un chemin (« ../ » ne sort pas de data/outils)

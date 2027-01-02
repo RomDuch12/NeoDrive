@@ -30,6 +30,19 @@ _NEWRPM_RE = re.compile(r'newRpm\s*[= ]\s*(\d+)')
 _RPM_RE = re.compile(r'^Rpm\s*=\s*(\d+)')
 _PROG_RE = re.compile(r'^\s*(?:export\s+)?program\s+(\w+)')
 _FEED_RE = re.compile(r'(\w+)\s*=\s*(-?[\d.]+)')
+#: un commentaire s'arrête à son guillemet — ou, s'il manque, à
+#: l'annotation suivante (l'en-tête n'en fait pas partie)
+_COMMENTAIRE_RE = re.compile(
+    r'@\s*Comment\s*=\s*"((?:(?!\r?\n[ \t]*@)[^"])*)')
+
+
+def commentaire_d_entete(content: str) -> str:
+    """Le commentaire du programme: NeoDrive en écrit une annotation par
+    ligne, toutes comptent."""
+    return '\n'.join(m.group(1) for m in _COMMENTAIRE_RE.finditer(
+        sans_sequences(content, '@')))
+
+
 _WP_RE = re.compile(
     r'@\s*WorkpieceGeometry\s*:.*?@', re.S)
 _WP_VALUES_RE = re.compile(
@@ -214,13 +227,13 @@ def scan_file(path: str, use_cache: bool = True) -> Dict:
                 'lines': 0}
 
     author = re.search(r'@\s*Author\s*=\s*"([^"]*)"', content)
-    comment = re.search(r'@\s*Comment\s*=\s*"([^"]*)"', content)
+    comment = commentaire_d_entete(content)
     result = {
         'path': path,
         'filename': os.path.basename(path),
         'error': None,
         'author': author.group(1) if author else "",
-        'comment': comment.group(1) if comment else "",
+        'comment': comment,
         'workpiece': parse_workpiece(content),
         'tools': _merge_usages(parse_tool_usages(content)),
         'programs': [b['name'] for b in sb.parse_main_blocks(content)

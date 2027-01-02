@@ -366,9 +366,10 @@ def import_simpl_as_blocks(filepath: str,
     author = re.search(r'@\s*Author\s*=\s*"([^"]*)"', content)
     if author:
         program.settings.author = author.group(1)
-    comment = re.search(r'@\s*Comment\s*=\s*"([^"]*)"', content)
+    from src.io.simpl_scan import commentaire_d_entete
+    comment = commentaire_d_entete(content)
     if comment:
-        program.settings.comment = comment.group(1)
+        program.settings.comment = comment
     wp = re.search(
         r'"MinEdge"\s*:\s*\{[^}]*"X"\s*:\s*([-+\d.]+)[^}]*'
         r'"Y"\s*:\s*([-+\d.]+)[^}]*"Z"\s*:\s*([-+\d.]+)[^}]*\}'

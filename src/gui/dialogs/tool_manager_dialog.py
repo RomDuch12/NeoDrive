@@ -1510,11 +1510,12 @@ class ToolManagerPanel(QWidget):
             self.table.setCurrentCell(target_row, 0)
 
     def _copy_tool_to_clipboard(self, tool):
-        """Copie Tool type + Rpm + SetFeedTechnology de l'outil dans le clipboard."""
+        """L'appel de l'outil et ses avances, prêts à coller dans un
+        programme (« newRpm … » seul sur sa ligne y était refusé)."""
         text = (
-            f"Tool type=\"{tool.article_nr}\"\n"
-            f"newRpm {tool.rpm}\n"
-            f"SetFeedTechnology(approach={tool.feed_approach} "
+            f"Tool type=\"{tool.article_nr}\" newRpm={tool.rpm} "
+            f"skipRestoring\n"
+            f"SetFeedTechnology (approach={tool.feed_approach} "
             f"finishing={tool.feed_finishing} plunge={tool.feed_plunge} "
             f"ramp={tool.feed_ramp} roughing={tool.feed_roughing})")
         QApplication.clipboard().setText(text)

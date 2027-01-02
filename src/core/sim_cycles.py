@@ -190,6 +190,12 @@ class _Arret(Exception):
     """Plafond de sommets atteint."""
 
 
+#: une ligne qui ne peut pas être la suite d'une annotation « @ … @ »:
+#: une autre annotation, ou un programme
+REPRISE_ANNOTATION = re.compile(
+    r'\s*(?:@\s*[A-Za-z]\w*\s*[=:]|export\s+program\s+\w)')
+
+
 def _sans_commentaire(ligne: str) -> str:
     """La ligne sans son commentaire « # … » (hors guillemets)."""
     if '#' not in ligne:
@@ -216,6 +222,12 @@ def recoller(lignes):
     n = 0
     for brute in lignes:
         s = brute.strip()
+        if attente is not None and attente[:1] == '@' \
+                and REPRISE_ANNOTATION.match(s):
+            # une annotation jamais refermée (« @ Comment = "… ») avalait
+            # l'en-tête et le programme: la simulation restait vide
+            sortie.append(attente)
+            attente = None
         if attente is None:
             if s.startswith('$$$'):
                 sortie.append(s)
